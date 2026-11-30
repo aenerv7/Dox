@@ -6,7 +6,7 @@ $root = $PSScriptRoot
 $dist = Join-Path $root 'dist'
 $out = Join-Path $root 'web-ext-artifacts'
 $id = 'ghost-downloader@magi'
-$version = '1.0.0'
+$version = '1.0.1'
 $stem = "ghost-downloader-$version"
 $npm = if ($IsWindows) { 'npm.cmd' } else { 'npm' }
 
@@ -70,7 +70,8 @@ try {
     if ($gecko.id -cne $id -or $manifest.version -ne $version -or $gecko.Contains('update_url')) {
         throw 'Unexpected Firefox identity, version or update channel'
     }
-    if ($manifest.incognito -ne 'not_allowed') { throw 'The listing requires private browsing to be disabled' }
+    # Private windows follow the upstream default: no incognito key, so spanning.
+    if ($manifest.Contains('incognito')) { throw 'Unexpected private browsing restriction' }
     $licenses = Join-Path $dist 'licenses'
     foreach ($required in 'npm/index.json','cat-catch/LICENSE') {
         if (!(Test-Path -LiteralPath (Join-Path $licenses $required) -PathType Leaf)) { throw "Missing licenses/$required" }

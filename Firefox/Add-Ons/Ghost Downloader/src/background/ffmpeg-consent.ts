@@ -36,7 +36,7 @@ export function createConsent() {
 
   function request(input: Record<string, unknown>, sender: Sender) {
     const tabId = sender.tab?.id;
-    if (job || Date.now() < nextPrompt || sender.id !== chrome.runtime.id || tabId === undefined || sender.tab?.incognito || !sender.url || !/^https?:\/\//i.test(sender.url)) { return false; }
+    if (job || Date.now() < nextPrompt || sender.id !== chrome.runtime.id || tabId === undefined || !sender.url || !/^https?:\/\//i.test(sender.url)) { return false; }
     if (typeof input.action !== 'string' || !Array.isArray(input.files) || !input.files.length || !input.files.every(mediaFile)) { return false; }
 
     // Send only the media and metadata used by the bundled recorder and merger.

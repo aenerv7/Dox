@@ -14,8 +14,8 @@ fix/firefox-popup-layout-and-downloads (c962609a8dced7e0e8ce09e9bb3b2bc096c68d76
   1. Restore the popup theme before the first paint to prevent background flashes.
   2. Hand off recognized downloads before Firefox opens its native save dialog.
   3. Keep empty-state icons and text in place when opening or switching tabs.
-For this distribution, private windows are excluded and each transfer to the
-third-party online FFmpeg tool requires confirmation in an extension page.
+Private windows behave as in upstream, and each transfer to the third-party
+online FFmpeg tool requires confirmation in an extension page.
 
 Cat Catch: https://github.com/xifangczy/cat-catch
 Vendored revision: 97f6005bf06230338001d4b0458a959b722cb384.

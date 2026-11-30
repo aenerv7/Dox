@@ -3,7 +3,7 @@
   "name": "__MSG_extensionName__",
   "description": "__MSG_extensionDescription__",
   "default_locale": "en",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "permissions": [
     "alarms",
     "contextMenus",
@@ -91,7 +91,6 @@
     ],
     "type": "module"
   },
-  "incognito": "not_allowed",
   "homepage_url": "https://github.com/aenerv7/Dox/tree/main/Firefox/Add-Ons/Ghost%20Downloader",
   "browser_specific_settings": {
     "gecko": {

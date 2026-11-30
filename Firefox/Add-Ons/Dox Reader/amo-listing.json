@@ -22,8 +22,8 @@
   "version": {
     "license": "MIT",
     "release_notes": {
-      "en-US": "Use native modal dialogs for feed management and settings, with improved keyboard focus behavior.",
-      "zh-CN": "订阅管理与设置改用原生模态对话框，改善键盘焦点操作。"
+      "en-US": "On Android, the Back button or gesture now closes the current dialog or returns to the article list instead of leaving the reader.",
+      "zh-CN": "在 Android 上，返回键或返回手势会先关闭当前对话框或返回文章列表，而不是直接离开阅读器。"
     }
   }
 }
