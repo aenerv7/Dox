@@ -1,4 +1,5 @@
 #requires -Version 5.1
+
 <#
 .SYNOPSIS
     修改 Android APK 的应用名称（android:label），包名、签名身份和其余内容保持不变。
@@ -20,6 +21,9 @@
       - apksigner / zipalign / aapt -> tools\build-tools\（从 Google 下载 build-tools 压缩包）
       查找顺序：-ToolsDir 指定目录 -> 脚本目录 tools\ -> PATH -> Android SDK（ANDROID_HOME 等）
       -> 自动下载到脚本目录 tools\。
+
+.PARAMETER Help
+    显示用法、参数说明和示例后退出。可使用 --help 或 -Help。
 
 .PARAMETER ApkPath
     原始 APK 路径（使用 -SetupTools 时可不填）。
@@ -93,8 +97,16 @@ param(
     [string]$KeyPass,
     [switch]$SkipSign,
     [switch]$KeepWork,
-    [switch]$Quiet
+    [switch]$Quiet,
+    [Alias('-help')]
+    [switch]$Help
 )
+
+# 在 PowerShell 提示符下，--help 会绑定为第一个位置参数，而不是开关。
+if ($Help -or ($ApkPath -eq '--help' -and $PSBoundParameters.Count -eq 1)) {
+    Get-Help -Name $PSCommandPath -Full
+    return
+}
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
