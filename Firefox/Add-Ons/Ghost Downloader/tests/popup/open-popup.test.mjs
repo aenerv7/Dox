@@ -9,7 +9,7 @@ const {outputFiles} = await build({
   bundle: true, write: false, format: 'iife', globalName: 'helpers',
 });
 
-async function open({error, result = {ok: true}, enabled = true, existing = []}) {
+async function open({error, enabled = true, existing = [], focusAvailable = false}) {
   const opened = [];
   const focused = [];
   const chrome = {
@@ -17,12 +17,14 @@ async function open({error, result = {ok: true}, enabled = true, existing = []})
     action: {openPopup: async () => { if (error) { throw Error(error); } }},
     storage: {local: {get: async () => ({shouldOpenPopupOnSent: enabled})}},
     runtime: {getURL: path => `moz-extension://test/${path.replace(/^\//, '')}`, getManifest: () => ({action: {default_popup: 'popup.html'}})},
-    tabs: {query: async () => existing},
-    windows: {getLastFocused: async () => ({focused: true, incognito: false}), create: async options => opened.push(options), update: async id => focused.push(id)},
+    tabs: {query: async () => existing, get: async () => null},
+    windows: {WINDOW_ID_NONE: -1, getLastFocused: async () => ({focused: true, incognito: false}),
+      create: async options => opened.push(options), update: async id => focused.push(id),
+      onFocusChanged: focusAvailable ? {addListener() {}, removeListener() {}} : undefined},
   };
-  const ctx = vm.createContext({chrome});
+  const ctx = vm.createContext({chrome, self: {setTimeout, clearTimeout}});
   vm.runInContext(outputFiles[0].text, ctx);
-  await ctx.helpers.openActionPopup(result);
+  await ctx.helpers.openActionPopup();
   return {opened, focused};
 }
 
@@ -36,8 +38,8 @@ test('Firefox opens the extension panel when its toolbar requires a gesture', as
   assert.deepEqual(focused, [5]);
 });
 
-test('no fallback on success, focus errors, draft tasks or disabled popups', async () => {
-  for (const options of [{}, {error: 'window is not focused'}, {result: {ok: true, isDrafted: true}, error: gestureError}, {enabled: false, error: gestureError}]) {
+test('no fallback on success, focus errors or disabled popups', async () => {
+  for (const options of [{}, {error: 'window is not focused'}, {enabled: false, error: gestureError}]) {
     assert.deepEqual(await open(options), {opened: [], focused: []});
   }
 });

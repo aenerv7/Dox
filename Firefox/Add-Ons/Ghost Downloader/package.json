@@ -1,11 +1,11 @@
 {
   "name": "dox-ghost-downloader",
   "private": true,
-  "version": "1.0.1",
+  "version": "1.1.0",
   "type": "module",
   "scripts": {
     "build": "node ./scripts/build.mjs",
-    "test": "node --test",
+    "test": "node ./scripts/test.mjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

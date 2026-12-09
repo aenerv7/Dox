@@ -17,10 +17,6 @@
   "advancedFeaturesHint": {
     "message": "Ative conforme necessário; alguns recursos exigem injeção de página ou permissões especiais"
   },
-  "audio": {
-    "message": "Áudio",
-    "description": "Badge label for audio resources"
-  },
   "audioTrack": {
     "message": "Faixa de áudio"
   },
@@ -193,6 +189,9 @@
   },
   "errorMediaSourceUnrecognized": {
     "message": "Origem da mídia não reconhecida"
+  },
+  "errorMseStreamUseCacheCapture": {
+    "message": "Nenhum link direto foi detectado. Tente Extensão -> Avançado -> Captura de cache"
   },
   "errorMergeFailed": {
     "message": "Falha na mesclagem online"
@@ -597,15 +596,11 @@
   "resolving": {
     "message": "Resolvendo"
   },
-  "resource": {
-    "message": "Recurso",
-    "description": "Fallback badge label when type is unknown"
-  },
   "resourceBridgeUnavailableDescription": {
-    "message": "A aba atual não pode fornecer a lista de recursos no momento."
+    "message": "Não é possível acessar recursos de mídia em páginas internas do navegador ou em páginas com acesso restrito."
   },
   "resourceBridgeUnavailableTitle": {
-    "message": "A aba atual não suporta ponte de recursos"
+    "message": "Não foi possível obter os recursos da página atual"
   },
   "resourceProcessed": {
     "message": "Recurso processado com sucesso"
@@ -634,12 +629,6 @@
   "scanning": {
     "message": "Examinando…"
   },
-  "scopeCurrentPage": {
-    "message": "Página atual"
-  },
-  "scopeOtherPages": {
-    "message": "Outras páginas"
-  },
   "screenCapture": {
     "message": "Captura de tela"
   },
@@ -667,32 +656,14 @@
       }
     }
   },
-  "sendCount": {
-    "message": "Enviar ($1)",
-    "placeholders": {
-      "1": {
-        "content": "$1",
-        "example": "3"
-      }
-    }
-  },
   "sendCurrentMediaToGhostDownloader": {
     "message": "Enviar mídia atual para Ghost Downloader"
-  },
-  "sendToDesktop": {
-    "message": "Enviar para Ghost Downloader"
   },
   "sending": {
     "message": "Enviando"
   },
   "sent": {
     "message": "Enviado"
-  },
-  "sentToBrowserDownload": {
-    "message": "Enviado ao navegador para download"
-  },
-  "sentToDesktop": {
-    "message": "Enviado para Ghost Downloader"
   },
   "serverUrlSaved": {
     "message": "Endereço salvo"
@@ -726,10 +697,6 @@
   },
   "unmute": {
     "message": "Ativar som"
-  },
-  "video": {
-    "message": "Vídeo",
-    "description": "Badge label for video resources"
   },
   "videoRecording": {
     "message": "Gravação de vídeo"
@@ -804,9 +771,6 @@
   "filterOther": {
     "message": "Outros"
   },
-  "moreKinds": {
-    "message": "Mais tipos"
-  },
   "sortByTime": {
     "message": "Tempo"
   },
@@ -817,7 +781,7 @@
     "message": "Nome"
   },
   "searchResourcesPlaceholder": {
-    "message": "Pesquisar nome ou link"
+    "message": "Pesquisar por título ou origem"
   },
   "noMatchingResourcesTitle": {
     "message": "Nenhum recurso correspondente"
@@ -875,5 +839,240 @@
   },
   "mediaButtonStyleHint": {
     "message": "O estilo compacto mostra apenas o ícone"
+  },
+  "sortByResolution": {
+    "message": "Resolução"
+  },
+  "sortByDuration": {
+    "message": "Duração"
+  },
+  "liveStream": {
+    "message": "Transmissão ao vivo"
+  },
+  "probeFailed": {
+    "message": "Falha na detecção"
+  },
+  "resendToDesktop": {
+    "message": "Reenviar"
+  },
+  "offlineCannotSend": {
+    "message": "O aplicativo para desktop não está conectado. Não é possível enviar"
+  },
+  "offlineCannotMerge": {
+    "message": "O aplicativo para desktop não está conectado. Não é possível mesclar"
+  },
+  "mergeBlockCount": {
+    "message": "Selecione 2 recursos para mesclar"
+  },
+  "mergeBlockUnsupported": {
+    "message": "Os recursos selecionados não oferecem suporte à mesclagem online"
+  },
+  "mergeBlockSameRole": {
+    "message": "Selecione 1 faixa de vídeo e 1 faixa de áudio"
+  },
+  "mergeSelectedTooltip": {
+    "message": "Mesclar as faixas de áudio e vídeo selecionadas"
+  },
+  "copyLink": {
+    "message": "Copiar link"
+  },
+  "linkCopied": {
+    "message": "Link copiado"
+  },
+  "errorCopyFailed": {
+    "message": "Falha ao copiar o link"
+  },
+  "clearSentResources": {
+    "message": "Limpar itens enviados"
+  },
+  "dashSectionTitle": {
+    "message": "Faixas de áudio e vídeo DASH ($1)",
+    "placeholders": {
+      "1": {
+        "content": "$1",
+        "example": "4"
+      }
+    }
+  },
+  "dashSectionHint": {
+    "message": "Mídia com faixas separadas, que podem ser combinadas"
+  },
+  "hlsSectionTitle": {
+    "message": "Segmentos HLS ($1)",
+    "placeholders": {
+      "1": {
+        "content": "$1",
+        "example": "12"
+      }
+    }
+  },
+  "hlsSectionHint": {
+    "message": "Recomenda-se baixar diretamente a lista M3U8"
+  },
+  "resourcesSentSummary": {
+    "message": "$1 recurso(s) enviado(s)",
+    "placeholders": {
+      "1": {
+        "content": "$1",
+        "example": "3"
+      }
+    }
+  },
+  "resourcesSentPartial": {
+    "message": "$1 item(ns) enviado(s); falha no envio de $2 item(ns)",
+    "placeholders": {
+      "1": {
+        "content": "$1",
+        "example": "2"
+      },
+      "2": {
+        "content": "$2",
+        "example": "1"
+      }
+    }
+  },
+  "errorSendResourcesFailed": {
+    "message": "$1 item(ns) enviado(s); $2 item(ns) com falha no envio",
+    "placeholders": {
+      "1": {
+        "content": "$1",
+        "example": "2"
+      }
+    }
+  },
+  "errorRemoveResourcesFailed": {
+    "message": "Falha ao remover o recurso"
+  },
+  "resourcesRemoved": {
+    "message": "$1 recurso(s) removido(s)",
+    "placeholders": {
+      "1": {
+        "content": "$1",
+        "example": "3"
+      }
+    }
+  },
+  "probeErrorTimeout": {
+    "message": "Tempo limite de carregamento esgotado"
+  },
+  "probeErrorNetwork": {
+    "message": "Falha na requisição de rede"
+  },
+  "probeErrorDecode": {
+    "message": "Falha na decodificação da mídia"
+  },
+  "probeErrorUnsupported": {
+    "message": "Formato de mídia não compatível ou link expirado"
+  },
+  "probeErrorMediaAccess": {
+    "message": "Não foi possível configurar os cabeçalhos de requisição de acesso à mídia"
+  },
+  "audioStream": {
+    "message": "Áudio"
+  },
+  "videoStream": {
+    "message": "Vídeo"
+  },
+  "download": {
+    "message": "Download"
+  },
+  "downloadFullVideoTooltip": {
+    "message": "Baixar vídeo completo (mescla áudio e vídeo automaticamente)"
+  },
+  "unmutePreview": {
+    "message": "Ativar o som"
+  },
+  "mutePreview": {
+    "message": "Silenciar"
+  },
+  "collapse": {
+    "message": "Recolher"
+  },
+  "preview": {
+    "message": "Pré-visualização"
+  },
+  "chooseQuality": {
+    "message": "Selecionar qualidade de imagem"
+  },
+  "downloadVideoTrackOnly": {
+    "message": "Baixar somente a faixa de vídeo"
+  },
+  "downloadAudioTrackOnly": {
+    "message": "Baixar somente a faixa de áudio"
+  },
+  "multiSelect": {
+    "message": "Seleção múltipla"
+  },
+  "exitMultiSelect": {
+    "message": "Concluir"
+  },
+  "remove": {
+    "message": "Remover"
+  },
+  "qualityCount": {
+    "message": "$1 qualidades de imagem",
+    "placeholders": {
+      "1": {
+        "content": "$1",
+        "example": "3"
+      }
+    }
+  },
+  "videoOnlyTag": {
+    "message": "Sem faixa de áudio"
+  },
+  "pairedTag": {
+    "message": "Pareado"
+  },
+  "qualitiesTitle": {
+    "message": "Qualidades de imagem disponíveis"
+  },
+  "downloadQuality": {
+    "message": "Baixar nesta qualidade de imagem"
+  },
+  "sortByCapturedAt": {
+    "message": "Hora da descoberta"
+  },
+  "currentPage": {
+    "message": "Página atual"
+  },
+  "otherPages": {
+    "message": "Outras páginas"
+  },
+  "clearCurrentScope": {
+    "message": "Limpar a lista atual"
+  },
+  "streamPartsTitle": {
+    "message": "Segmentos de mídia ($1)",
+    "placeholders": {
+      "1": {
+        "content": "$1",
+        "example": "12"
+      }
+    }
+  },
+  "streamPartsHint": {
+    "message": "Normalmente basta baixar o vídeo completo acima"
+  },
+  "selectedSummary": {
+    "message": "$1 item(ns) selecionado(s)",
+    "placeholders": {
+      "1": {
+        "content": "$1",
+        "example": "2"
+      }
+    }
+  },
+  "hiddenSelectedCount": {
+    "message": "(inclui $1 ocultos)",
+    "placeholders": {
+      "1": {
+        "content": "$1",
+        "example": "1"
+      }
+    }
+  },
+  "filterImagesTooltip": {
+    "message": "Filtrar imagens"
   }
 }

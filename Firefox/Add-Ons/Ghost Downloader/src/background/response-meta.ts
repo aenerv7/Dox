@@ -4,7 +4,7 @@ type NetworkResponseMeta = {
   isAttachment: boolean;
   mime: string;
   filename: string;
-  supportsRange: boolean;
+  canUseRange: boolean;
   cookie: string;
 };
 
@@ -15,8 +15,11 @@ export function basenameOf(path: string): string {
   return slashIndex >= 0 ? trimmed.slice(slashIndex + 1) : trimmed;
 }
 
+// Response headers decide three things for a capture or a download: how large the
+// payload is, whether resuming is possible, and whether the browser treats the
+// response as a file download rather than a page.
 export function toResponseMeta(headers: chrome.webRequest.HttpHeader[] | undefined): NetworkResponseMeta {
-  const meta: NetworkResponseMeta = { size: 0, hasSize: false, isAttachment: false, mime: "", filename: "", supportsRange: false, cookie: "" };
+  const meta: NetworkResponseMeta = { size: 0, hasSize: false, isAttachment: false, mime: "", filename: "", canUseRange: false, cookie: "" };
   let contentLengthSize = 0;
   let contentRangeSize = 0;
   const cookies: string[] = [];
@@ -39,11 +42,11 @@ export function toResponseMeta(headers: chrome.webRequest.HttpHeader[] | undefin
         meta.filename = basenameOf(filename);
       }
     } else if (name === "accept-ranges") {
-      meta.supportsRange = value.toLowerCase().includes("bytes");
+      meta.canUseRange = value.toLowerCase().includes("bytes");
     } else if (name === "content-range") {
       const size = Number.parseInt(value.split("/")[1] ?? "", 10);
       contentRangeSize = Number.isFinite(size) && size > 0 ? size : contentRangeSize;
-      meta.supportsRange = true;
+      meta.canUseRange = true;
     } else if (name === "set-cookie") {
       const pair = value.split(";", 1)[0]?.trim() ?? "";
       const eqIndex = pair.indexOf("=");

@@ -1,700 +1,1191 @@
-import {basenameOf, toResponseMeta} from "./response-meta";
-import type {Resource, CommandResult, ResourceCollectionState} from "../shared/types";
+import {toResponseMeta} from "./response-meta";
+import {isCatCatchM3u8, isCatCatchMedia, isCatCatchMpd} from "../shared/cat-catch";
+import {readMediaHead} from "../shared/media-head";
+import type {
+  CommandResult,
+  MediaPatch,
+  ResourceCollectionState,
+  ResourceData,
+  ResourceScope,
+  Selection,
+  SendMode,
+} from "../shared/types";
+import {buildCookieHeader, toCanonicalUrl, toFileExtension, toHost, toMimeFromUrl, toUrlFilename} from "../shared/url";
 import {
-    canUseOnlineMergeSelection,
-    domainFromUrl,
-    fileExtension,
-    filenameFromUrl,
-    isCapturable,
-    mimeFromUrl,
-    sortResourcesForOnlineMerge,
-} from "../shared/utils";
-import {isCatCatchMedia} from "../shared/cat-catch";
-import type {Selection} from "../page-media/types";
+  isCapturableResource,
+  mergeBlockReason,
+  Resource,
+  type ResourceInput,
+  sortResourcesForMerge,
+  TabResources,
+  taskTitleForResources,
+  toCaptureFilename,
+  type TabResourcesData,
+} from "../models/resource";
 import {
-    BRIDGE_HEADER_SNAPSHOTS_KEY,
-    BRIDGE_LAST_ACTIVE_TAB_KEY,
-    BRIDGE_PERSIST_DEBOUNCE_MS,
-    BRIDGE_RESOURCE_CACHE_KEY,
+  BRIDGE_HEADER_SNAPSHOTS_KEY,
+  BRIDGE_LAST_ACTIVE_TAB_KEY,
+  BRIDGE_REDIRECTS_KEY,
+  BRIDGE_RESOURCE_CACHE_KEY,
+  BRIDGE_THUMBNAILS_KEY,
+  HEADER_EXPIRATION_MS,
+  HEADER_PERSIST_DEBOUNCE_MS,
+  HEADER_SNAPSHOT_LIMIT,
+  MEDIA_ACCESS_RULE_ID_BASE,
+  RESOURCE_LIMIT,
+  RESOURCE_PERSIST_DEBOUNCE_MS,
+  THUMBNAIL_LIMIT,
+  THUMBNAIL_MAX_BYTES,
 } from "./constants";
-import {findTab, loadSessionState, openActionPopup, queryTabs, saveSessionState,} from "./chrome-helpers";
-import {toResourceTaskOptions, taskNameForResource, resourceNameFromCapture} from "./download-spec";
-import {
-    ResourceCache,
-    selectAllowedHeaders,
-    urlWithoutHash,
-    type HeaderSnapshot,
-} from "./resource-cache";
+import {findTab, loadSessionState, queryTabs, saveSessionState} from "./chrome-helpers";
+import type {CreateTaskRequest} from "./desktop-bridge";
 
-// From cat-catch's addMedia path — DOM-side discovery pushed up by capturePageResource.
-type CapturePayload = {
+const MEDIA_ACCESS_HEADERS = ["referer", "origin", "cookie", "user-agent", "authorization"] as const;
+const MANIFEST_PROBE_TIMEOUT_MS = 12_000;
+const HTTP_URL_RE = /^https?:/i;
+
+// Gated CDNs use custom auth headers (x-nd-auth, ...) that no allowlist can enumerate, so only drop ones that break desktop requests.
+const HEADER_BLOCKLIST = new Set([
+  "range", "if-range", "if-match", "if-none-match", "if-modified-since", "if-unmodified-since",
+  "content-length", "content-type", "accept-encoding", "host", "connection", "keep-alive",
+  "transfer-encoding", "te", "trailer", "upgrade", "expect",
+  "proxy-authorization", "proxy-connection", "alt-used", "purpose", "sec-purpose",
+]);
+
+interface HeaderSnapshot {
   url: string;
-  href?: string;
-  filename?: string;
+  host: string;
+  headers: Record<string, string>;
+  capturedAt: number;
+  tabId: number | null;
+  canUseRange: boolean;
+  size: number;
+  hasRequestHeaders: boolean;
   mime?: string;
-  ext?: string;
-  poster?: string;
-  resourceUrls?: string[];
-  requestHeaders?: Record<string, string>;
+  filename?: string;
+}
+
+type ResourceBridgeOptions = {
+  sendDesktopRequest: (request: CreateTaskRequest) => Promise<CommandResult>;
+  onChanged?: () => void;
+  onThumbnailAdded?: (id: string, dataUrl: string) => void;
 };
 
-// From overlay click — strategy already disambiguated against the right <video>, so
-// background just augments with headers and dispatches.
-type ClickPayload = {
-  selection: Selection;
-  href: string;
-  title: string;
-};
+function toAllowedHeaders(headers: Record<string, string> | undefined): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const [key, value] of Object.entries(headers ?? {})) {
+    const name = key.trim().toLowerCase();
+    const text = value.trim();
+    if (name && text && !HEADER_BLOCKLIST.has(name)) {
+      result[name] = text;
+    }
+  }
+  return result;
+}
 
-type DesktopRequestSender = <T extends CommandResult>(payload: Record<string, unknown>, timeoutMs?: number) => Promise<T>;
+function toBasename(path: string): string {
+  const trimmed = path.trim();
+  if (!trimmed) { return ""; }
+  const slash = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  return slash >= 0 ? trimmed.slice(slash + 1) : trimmed;
+}
 
-export function createResourceBridge(options: {
-  sendDesktopRequest: DesktopRequestSender;
-}) {
-  let bridgePersistTimer: number | null = null;
-  let loadedFromStorage = false;
+function toOrigin(url: string): string {
+  try { return new URL(url).origin; } catch { return ""; }
+}
+
+function isExtensionTab(tab: chrome.tabs.Tab | null | undefined): boolean {
+  return /^chrome-extension:|^moz-extension:/i.test(tab?.url || tab?.pendingUrl || "");
+}
+
+export function createResourceBridge(options: ResourceBridgeOptions) {
+  const { sendDesktopRequest, onChanged, onThumbnailAdded } = options;
+
+  let extensionOrigin = "";
+  let extensionHost = "";
+  try {
+    const parsed = new URL(chrome.runtime.getURL(""));
+    extensionOrigin = parsed.origin;
+    extensionHost = parsed.host;
+  } catch { /* non-extension test runtime */ }
+
+  const tabs = new Map<number, TabResources>();
+  const headerSnapshotsByUrl = new Map<string, HeaderSnapshot>();
+  const redirectsByUrl = new Map<string, string>();
+  const thumbnailMap = new Map<string, string>();
+  let thumbnailBytes = 0;
+
+  const mediaAccessRules = new Map<string, { ruleId: number; refs: number; ready: Promise<boolean> }>();
+  let nextMediaAccessRuleId = MEDIA_ACCESS_RULE_ID_BASE;
+
+  let resourcePersistTimer: ReturnType<typeof setTimeout> | null = null;
+  let headerPersistTimer: ReturnType<typeof setTimeout> | null = null;
+  let isLoaded = false;
   let lastActiveTabId: number | null = null;
 
-  const cache = new ResourceCache(scheduleBridgeStateSave);
-
-  function scheduleBridgeStateSave() {
-    if (bridgePersistTimer !== null) {
-      return;
+  function toFinalUrl(url: string): string {
+    let current = toCanonicalUrl(url);
+    if (!current) { return url; }
+    for (let i = 0; i < 10; i += 1) {
+      const next = redirectsByUrl.get(current);
+      if (!next || next === current) { break; }
+      current = next;
     }
-    bridgePersistTimer = self.setTimeout(() => {
-      bridgePersistTimer = null;
-      void saveBridgeState();
-    }, BRIDGE_PERSIST_DEBOUNCE_MS);
+    return current;
   }
 
-  async function saveBridgeState() {
-    const snapshot = cache.toSnapshot();
-    await saveSessionState({
-      [BRIDGE_RESOURCE_CACHE_KEY]: snapshot.resources,
-      [BRIDGE_HEADER_SNAPSHOTS_KEY]: snapshot.headers,
-      [BRIDGE_LAST_ACTIVE_TAB_KEY]: lastActiveTabId ?? 0,
-    });
-  }
-
-  // SW suspension loses all in-memory state; the debounced timer would be abandoned
-  // mid-window, dropping whatever was captured since the last flush. Called from
-  // chrome.runtime.onSuspend so the latest resources survive the restart.
-  async function flushState() {
-    if (bridgePersistTimer === null) {
-      return;
+  function tabForId(tabId: number): TabResources {
+    let tab = tabs.get(tabId);
+    if (!tab) {
+      tab = new TabResources(tabId, toFinalUrl);
+      tabs.set(tabId, tab);
     }
-    clearTimeout(bridgePersistTimer);
-    bridgePersistTimer = null;
-    await saveBridgeState();
+    return tab;
   }
 
-  function isCapturableUrl(url: string): boolean {
-    return /^https?:/i.test(url);
-  }
-
-  function hasSharedPathPrefix(left: string, right: string): boolean {
-    const normalizedLeft = urlWithoutHash(left);
-    const normalizedRight = urlWithoutHash(right);
-    if (!normalizedLeft || !normalizedRight) {
-      return false;
+  function clearExpiredHeaders(): void {
+    const cutoff = Date.now() - HEADER_EXPIRATION_MS;
+    for (const [url, snapshot] of headerSnapshotsByUrl) {
+      if (snapshot.capturedAt >= cutoff) { break; }
+      headerSnapshotsByUrl.delete(url);
     }
-    return normalizedLeft === normalizedRight || normalizedLeft.startsWith(normalizedRight) || normalizedRight.startsWith(normalizedLeft);
   }
 
-  async function tabIdByPageUrl(pageUrl: string): Promise<number | null> {
-    const normalizedPageUrl = urlWithoutHash(pageUrl);
-    if (!normalizedPageUrl) {
-      return null;
-    }
-
-    const tabs = await queryTabs({});
-    const exactMatch = tabs.find((tab) => tab.id && tab.url && hasSharedPathPrefix(tab.url, normalizedPageUrl));
-    if (exactMatch?.id) {
-      return exactMatch.id;
-    }
-
-    try {
-      const initiatorUrl = new URL(normalizedPageUrl);
-      const originMatch = tabs.find((tab) => {
-        if (!tab.id || !tab.url) {
-          return false;
-        }
-        try {
-          return new URL(tab.url).origin === initiatorUrl.origin;
-        } catch {
-          return false;
-        }
-      });
-      if (originMatch?.id) {
-        return originMatch.id;
-      }
-    } catch {
-      // Ignore invalid page URLs.
-    }
-
-    return null;
+  function thumbnails(): Record<string, string> {
+    return Object.fromEntries(thumbnailMap);
   }
 
-  async function setLastActiveTab(tabId: number | null) {
-    if (lastActiveTabId === tabId) {
-      return;
-    }
-    lastActiveTabId = tabId;
-    scheduleBridgeStateSave();
-  }
-
-  async function refreshActiveTabFromBrowser(): Promise<number | null> {
-    const tabs = await queryTabs({ active: true, currentWindow: true });
-    const tabId = tabs[0]?.id ?? null;
-    await setLastActiveTab(tabId);
-    return tabId;
-  }
-
-  async function currentTabId(preferredTabId: number | null = null): Promise<number | null> {
-    if (preferredTabId != null) {
-      const preferredTab = await findTab(preferredTabId);
-      if (preferredTab?.id) {
-        await setLastActiveTab(preferredTab.id);
-        return preferredTab.id;
+  function buildResourceWrites(): Record<string, unknown> {
+    const snapshot: Record<string, TabResourcesData> = {};
+    for (const [tabId, tab] of tabs) {
+      if (!tab.isEmpty) {
+        snapshot[String(tabId)] = tab.toData();
       }
     }
-
-    const activeTabId = await refreshActiveTabFromBrowser();
-    if (activeTabId != null) {
-      return activeTabId;
-    }
-
-    if (lastActiveTabId != null) {
-      const current = await findTab(lastActiveTabId);
-      if (current?.id) {
-        return current.id;
-      }
-    }
-
-    return null;
+    return {
+      [BRIDGE_RESOURCE_CACHE_KEY]: snapshot,
+      [BRIDGE_REDIRECTS_KEY]: Object.fromEntries(redirectsByUrl),
+      [BRIDGE_THUMBNAILS_KEY]: thumbnails(),
+    };
   }
 
-  async function tabIdForPageMessage(sender: chrome.runtime.MessageSender, href?: string): Promise<number | null> {
-    if (sender.tab?.id) {
-      await setLastActiveTab(sender.tab.id);
-      return sender.tab.id;
+  function buildHeaderWrites(): Record<string, unknown> {
+    clearExpiredHeaders();
+    return { [BRIDGE_HEADER_SNAPSHOTS_KEY]: [...headerSnapshotsByUrl.values()] };
+  }
+
+  function scheduleResourceSave(): void {
+    if (resourcePersistTimer !== null) { return; }
+    resourcePersistTimer = setTimeout(() => {
+      resourcePersistTimer = null;
+      void saveSessionState(buildResourceWrites());
+    }, RESOURCE_PERSIST_DEBOUNCE_MS);
+  }
+
+  function scheduleHeaderSave(): void {
+    if (headerPersistTimer !== null) { return; }
+    headerPersistTimer = setTimeout(() => {
+      headerPersistTimer = null;
+      void saveSessionState(buildHeaderWrites());
+    }, HEADER_PERSIST_DEBOUNCE_MS);
+  }
+
+  function onResourcesChanged(): void {
+    scheduleResourceSave();
+    onChanged?.();
+  }
+
+  async function flush(): Promise<void> {
+    const writes: Record<string, unknown> = {};
+    if (resourcePersistTimer !== null) {
+      clearTimeout(resourcePersistTimer);
+      resourcePersistTimer = null;
+      Object.assign(writes, buildResourceWrites());
     }
-
-    const normalizedHref = href?.trim() ?? "";
-    if (normalizedHref) {
-      const matchedTabId = await tabIdByPageUrl(normalizedHref);
-      if (matchedTabId != null) {
-        return matchedTabId;
-      }
+    if (headerPersistTimer !== null) {
+      clearTimeout(headerPersistTimer);
+      headerPersistTimer = null;
+      Object.assign(writes, buildHeaderWrites());
     }
-
-    return currentTabId();
-  }
-
-  async function tabIdForNetworkRequest(details: chrome.webRequest.OnResponseStartedDetails): Promise<number | null> {
-    if (details.tabId > 0) {
-      return details.tabId;
+    if (Object.keys(writes).length > 0) {
+      await saveSessionState(writes);
     }
-    const snapshotTabId = cache.headerSnapshotByUrl(details.url)?.tabId;
-    if (snapshotTabId != null) {
-      return snapshotTabId;
+  }
+
+  function addThumbnail(id: string, dataUrl: string): void {
+    if (!id || !dataUrl || dataUrl.length > THUMBNAIL_MAX_BYTES) { return; }
+    const prev = thumbnailMap.get(id);
+    if (prev !== undefined) {
+      thumbnailBytes -= prev.length;
+      thumbnailMap.delete(id);
     }
-    const matchedTabId = await tabIdByPageUrl(details.initiator ?? "");
-    return matchedTabId ?? currentTabId();
+    thumbnailMap.set(id, dataUrl);
+    thumbnailBytes += dataUrl.length;
+    while (thumbnailMap.size > THUMBNAIL_LIMIT || thumbnailBytes > THUMBNAIL_MAX_BYTES) {
+      const oldest = thumbnailMap.entries().next().value;
+      if (!oldest) { break; }
+      thumbnailMap.delete(oldest[0]);
+      thumbnailBytes -= oldest[1].length;
+    }
   }
 
-  function shouldCapture(url: string, type: string, extension: string, mime: string): boolean {
-    return isCapturableUrl(url) && (type === "media" || isCapturable(extension, mime));
+  function saveThumbnailFromPatch(patch: MediaPatch): MediaPatch {
+    const dataUrl = patch.thumbnailDataUrl;
+    if (!dataUrl) { return patch; }
+    const rest: MediaPatch = { ...patch };
+    delete rest.thumbnailDataUrl;
+    if (dataUrl.length > THUMBNAIL_MAX_BYTES) { return rest; }
+
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < dataUrl.length; i += 1) {
+      hash = Math.imul(hash ^ dataUrl.charCodeAt(i), 0x01000193);
+    }
+    const id = `${(hash >>> 0).toString(16)}-${dataUrl.length}`;
+    const isNew = !thumbnailMap.has(id);
+    addThumbnail(id, dataUrl);
+    if (isNew) {
+      scheduleResourceSave();
+      onThumbnailAdded?.(id, dataUrl);
+    }
+    return { ...rest, thumbnailId: id };
   }
 
-  // Cross-origin opaque requests get the literal string "null" here.
-  function initiatorOf(details: { initiator?: string }): string {
-    return details.initiator && details.initiator !== "null" ? details.initiator : "";
-  }
-
-  async function downloadResourceViaBrowser(resource: Resource): Promise<void> {
-    const filename = taskNameForResource(resource);
-
-    return new Promise((resolve, reject) => {
-      chrome.downloads.download(
-        {
-          url: resource.url,
-          filename,
-        },
-        (downloadId) => {
-          const lastError = chrome.runtime.lastError;
-          if (lastError) {
-            reject(new Error(lastError.message));
-            return;
-          }
-          if (typeof downloadId !== "number") {
-            reject(new Error(chrome.i18n.getMessage("errorBrowserNoDownloadId")));
-            return;
-          }
-          resolve();
-        },
-      );
-    });
-  }
-
-  async function loadPersistentState() {
-    const bridgeState = await loadSessionState<{
-      [BRIDGE_RESOURCE_CACHE_KEY]: Record<string, Resource[]>;
+  async function load(): Promise<void> {
+    const state = await loadSessionState<{
+      [BRIDGE_RESOURCE_CACHE_KEY]: Record<string, TabResourcesData | ResourceData[]>;
       [BRIDGE_HEADER_SNAPSHOTS_KEY]: HeaderSnapshot[];
+      [BRIDGE_REDIRECTS_KEY]: Record<string, string>;
+      [BRIDGE_THUMBNAILS_KEY]: Record<string, string>;
       [BRIDGE_LAST_ACTIVE_TAB_KEY]: number;
     }>({
       [BRIDGE_RESOURCE_CACHE_KEY]: {},
       [BRIDGE_HEADER_SNAPSHOTS_KEY]: [],
+      [BRIDGE_REDIRECTS_KEY]: {},
+      [BRIDGE_THUMBNAILS_KEY]: {},
       [BRIDGE_LAST_ACTIVE_TAB_KEY]: 0,
     });
 
-    cache.load({
-      resources: bridgeState[BRIDGE_RESOURCE_CACHE_KEY] ?? {},
-      headers: bridgeState[BRIDGE_HEADER_SNAPSHOTS_KEY] ?? [],
-    });
-
-    const storedTabId = Number(bridgeState[BRIDGE_LAST_ACTIVE_TAB_KEY] ?? 0) || null;
-    if (lastActiveTabId === null) {
-      lastActiveTabId = storedTabId;
+    redirectsByUrl.clear();
+    for (const [from, to] of Object.entries(state[BRIDGE_REDIRECTS_KEY] ?? {})) {
+      const normFrom = toCanonicalUrl(from);
+      const normTo = toCanonicalUrl(to);
+      if (normFrom && normTo && normFrom !== normTo) {
+        redirectsByUrl.set(normFrom, normTo);
+      }
     }
-    loadedFromStorage = true;
+    while (redirectsByUrl.size > RESOURCE_LIMIT) {
+      redirectsByUrl.delete(redirectsByUrl.keys().next().value!);
+    }
+
+    headerSnapshotsByUrl.clear();
+    const sortedHeaders = [...(state[BRIDGE_HEADER_SNAPSHOTS_KEY] ?? [])]
+      .filter((entry) => Boolean(entry?.url))
+      .sort((a, b) => a.capturedAt - b.capturedAt)
+      .slice(-HEADER_SNAPSHOT_LIMIT);
+    for (const entry of sortedHeaders) {
+      headerSnapshotsByUrl.set(entry.url, {
+        ...entry,
+        host: entry.host || toHost(entry.url),
+        headers: toAllowedHeaders(entry.headers),
+        tabId: entry.tabId ?? null,
+        canUseRange: Boolean(entry.canUseRange),
+        size: entry.size ?? 0,
+        hasRequestHeaders: Boolean(entry.hasRequestHeaders),
+      });
+    }
+    clearExpiredHeaders();
+
+    thumbnailMap.clear();
+    thumbnailBytes = 0;
+    for (const [id, dataUrl] of Object.entries(state[BRIDGE_THUMBNAILS_KEY] ?? {})) {
+      addThumbnail(id, dataUrl);
+    }
+
+    tabs.clear();
+    for (const [tabIdText, raw] of Object.entries(state[BRIDGE_RESOURCE_CACHE_KEY] ?? {})) {
+      const tabId = Number(tabIdText);
+      if (!Number.isInteger(tabId) || tabId <= 0 || !raw) { continue; }
+      const rawItems = Array.isArray(raw) ? raw : (raw.resources ?? []);
+      const resources = rawItems.map((item) => ({
+        ...item,
+        requestHeaders: toAllowedHeaders(item.requestHeaders),
+      }));
+      const restored = TabResources.fromData(
+        Array.isArray(raw) ? { tabId, resources } : { tabId, resources, keys: raw.keys },
+        toFinalUrl,
+      );
+      if (!restored.isEmpty) {
+        tabs.set(tabId, restored);
+      }
+    }
+
+    if (lastActiveTabId === null) {
+      lastActiveTabId = Number(state[BRIDGE_LAST_ACTIVE_TAB_KEY] ?? 0) || null;
+    }
+    isLoaded = true;
+  }
+
+  function clear(tabId?: number, isRemoved = false): number {
+    if (isRemoved && tabId != null && lastActiveTabId === tabId) {
+      void setLastActiveTab(null);
+    }
+    const targets = tabId != null ? [tabs.get(tabId)] : [...tabs.values()];
+    let count = 0;
+    let hasChanged = false;
+    for (const tab of targets) {
+      if (!tab) { continue; }
+      count += tab.size;
+      hasChanged ||= !tab.isEmpty;
+      tabs.delete(tab.tabId);
+    }
+    if (hasChanged) { onResourcesChanged(); }
+    return count;
+  }
+
+  function headerSnapshotByUrl(url: string): HeaderSnapshot | null {
+    clearExpiredHeaders();
+    return headerSnapshotsByUrl.get(url) ?? headerSnapshotsByUrl.get(toCanonicalUrl(url)) ?? null;
+  }
+
+  // Direct URL snapshot wins for non-cookie headers; cookies merge with the freshest same-host
+  // snapshot so auth/WAF cookies set on a sibling URL propagate across requests.
+  function headersByUrl(url: string, fallbackReferer = ""): Record<string, string> {
+    const direct = headerSnapshotByUrl(url);
+    let freshest: HeaderSnapshot | null = null;
+    const host = toHost(url);
+    if (host) {
+      for (const candidate of headerSnapshotsByUrl.values()) {
+        if (candidate.headers.cookie && candidate.host === host && (!freshest || candidate.capturedAt >= freshest.capturedAt)) {
+          freshest = candidate;
+        }
+      }
+    }
+    const headers: Record<string, string> = { ...(direct?.headers ?? freshest?.headers ?? {}) };
+    const cookie = buildCookieHeader(direct?.headers.cookie, freshest?.headers.cookie);
+    if (cookie) { headers.cookie = cookie; }
+    if (fallbackReferer && !direct?.hasRequestHeaders) { headers.referer = fallbackReferer; }
+    return headers;
+  }
+
+  function setHeaderSnapshot(
+    url: string,
+    headers: Record<string, string>,
+    tabId: number | null,
+    canUseRange: boolean,
+    size = 0,
+    hasRequestHeaders = false,
+    mime = "",
+    filename = "",
+  ): void {
+    const existing = headerSnapshotsByUrl.get(url);
+    const mergedHeaders: Record<string, string> = { ...existing?.headers, ...headers };
+    const cookie = buildCookieHeader(existing?.headers.cookie, headers.cookie);
+    if (cookie) { mergedHeaders.cookie = cookie; }
+    const mergedRange = canUseRange || Boolean(existing?.canUseRange);
+    const mergedSize = Math.max(0, size) || existing?.size || 0;
+    const mergedHasReq = hasRequestHeaders || Boolean(existing?.hasRequestHeaders);
+    const mergedMime = mime || existing?.mime || "";
+    const mergedFilename = filename || existing?.filename || "";
+    if (!mergedHasReq && Object.keys(mergedHeaders).length === 0 && !mergedRange && !mergedSize && !mergedMime && !mergedFilename) {
+      return;
+    }
+
+    headerSnapshotsByUrl.delete(url);
+    headerSnapshotsByUrl.set(url, {
+      url,
+      host: existing?.host || toHost(url),
+      headers: mergedHeaders,
+      capturedAt: Date.now(),
+      tabId: tabId ?? existing?.tabId ?? null,
+      canUseRange: mergedRange,
+      size: mergedSize,
+      hasRequestHeaders: mergedHasReq,
+      ...(mergedMime ? { mime: mergedMime } : {}),
+      ...(mergedFilename ? { filename: mergedFilename } : {}),
+    });
+    while (headerSnapshotsByUrl.size > HEADER_SNAPSHOT_LIMIT) {
+      headerSnapshotsByUrl.delete(headerSnapshotsByUrl.keys().next().value!);
+    }
+
+    if (hasRequestHeaders) {
+      const observed = headersByUrl(url);
+      let hasUpdated = false;
+      for (const tab of tabs.values()) {
+        if (tab.setHeaders(url, observed, mergedRange)) { hasUpdated = true; }
+      }
+      if (hasUpdated) { onResourcesChanged(); }
+    }
+    scheduleHeaderSave();
+  }
+
+  function resourceById(id: string): Resource | null {
+    const colon = id.indexOf(":");
+    if (colon > 0) {
+      const tabId = Number(id.slice(0, colon));
+      if (Number.isInteger(tabId) && tabId > 0) {
+        const hit = tabs.get(tabId)?.resourceById(id);
+        if (hit) { return hit; }
+      }
+    }
+    for (const tab of tabs.values()) {
+      const hit = tab.resourceById(id);
+      if (hit) { return hit; }
+    }
+    return null;
+  }
+
+  function resourceByUrl(url: string, tabId?: number): Resource | null {
+    if (tabId != null) {
+      return tabs.get(tabId)?.resourceByUrl(url) ?? null;
+    }
+    let best: Resource | null = null;
+    for (const tab of tabs.values()) {
+      const hit = tab.resourceByUrl(url);
+      if (hit && (!best || hit.capturedAt > best.capturedAt)) { best = hit; }
+    }
+    return best;
+  }
+
+  async function setLastActiveTab(tabId: number | null): Promise<void> {
+    if (lastActiveTabId === tabId) { return; }
+    lastActiveTabId = tabId;
+    await saveSessionState({ [BRIDGE_LAST_ACTIVE_TAB_KEY]: lastActiveTabId ?? 0 });
+  }
+
+  async function refreshActiveTabFromBrowser(): Promise<number | null> {
+    const [activeTab] = await queryTabs({ active: true, currentWindow: true });
+    if (activeTab && !isExtensionTab(activeTab)) {
+      const tabId = activeTab.id ?? null;
+      await setLastActiveTab(tabId);
+      return tabId;
+    }
+    if (lastActiveTabId != null) {
+      const previous = await findTab(lastActiveTabId);
+      if (previous?.id && !isExtensionTab(previous)) {
+        return previous.id;
+      }
+      await setLastActiveTab(null);
+    }
+    return null;
+  }
+
+  async function currentTabId(preferredTabId: number | null = null): Promise<number | null> {
+    if (preferredTabId != null) {
+      const preferred = await findTab(preferredTabId);
+      if (preferred?.id && !isExtensionTab(preferred)) {
+        await setLastActiveTab(preferred.id);
+        return preferred.id;
+      }
+    }
+    return refreshActiveTabFromBrowser();
+  }
+
+  async function tabIdByPageUrl(pageUrl: string): Promise<number | null> {
+    const normalized = toCanonicalUrl(pageUrl);
+    if (!normalized) { return null; }
+    const allTabs = await queryTabs({});
+    for (const tab of allTabs) {
+      if (!tab.id || !tab.url) { continue; }
+      const tabUrl = toCanonicalUrl(tab.url);
+      if (tabUrl && (tabUrl === normalized || tabUrl.startsWith(normalized) || normalized.startsWith(tabUrl))) {
+        return tab.id;
+      }
+    }
+    const origin = toOrigin(normalized);
+    if (!origin) { return null; }
+    return allTabs.find((tab) => Boolean(tab.id && tab.url && toOrigin(tab.url) === origin))?.id ?? null;
+  }
+
+  async function tabIdForPageMessage(sender: chrome.runtime.MessageSender, href?: string): Promise<number | null> {
+    if (sender.tab?.id) {
+      if (sender.tab.active) { await setLastActiveTab(sender.tab.id); }
+      return sender.tab.id;
+    }
+    const trimmed = href?.trim() ?? "";
+    if (trimmed) {
+      const matched = await tabIdByPageUrl(trimmed);
+      if (matched != null) { return matched; }
+    }
+    return currentTabId();
   }
 
   function addResource(
-    url: string,
     tabId: number,
-    tab: chrome.tabs.Tab | null,
-    pageUrl: string,
-    parts: {
-      filename: string;
-      mime: string;
-      size: number;
-      supportsRange: boolean;
+    input: Omit<ResourceInput, "tabId" | "requestHeaders" | "size" | "canUseRange"> & {
+      size?: number;
+      canUseRange?: boolean;
       extraHeaders?: Record<string, string>;
     },
-  ) {
-    const headerSnapshot = cache.headerSnapshotByUrl(url);
-    const headers = {
-      ...cache.headersForUrl(url, pageUrl || tab?.url || ""),
-      ...(parts.extraHeaders ?? {}),
-    };
-    const referer = headers.referer || "";
-
-    cache.add({
-      id: `${tabId}:${urlWithoutHash(url, true)}`,
-      tabId,
-      url,
-      pageTitle: tab?.title ?? "",
-      pageUrl: pageUrl || tab?.url || "",
-      filename: parts.filename,
-      mime: parts.mime,
-      size: parts.size,
-      supportsRange: parts.supportsRange || Boolean(headerSnapshot?.supportsRange),
-      referer,
-      requestHeaders: headers,
-      capturedAt: Date.now(),
-    });
+  ): Resource {
+    const { extraHeaders, ...rest } = input;
+    const snapshot = headerSnapshotByUrl(rest.url);
+    const isObserved = Boolean(snapshot?.hasRequestHeaders);
+    const requestHeaders = isObserved
+      ? headersByUrl(rest.url)
+      : { ...extraHeaders, ...headersByUrl(rest.url, extraHeaders?.referer || rest.pageUrl) };
+    const resource = tabForId(tabId).add(
+      {
+        ...rest,
+        tabId,
+        size: rest.size || snapshot?.size || 0,
+        canUseRange: Boolean(rest.canUseRange || snapshot?.canUseRange),
+        requestHeaders,
+      },
+      isObserved,
+    );
+    onResourcesChanged();
+    return resource;
   }
 
-  async function capturePageResource(sender: chrome.runtime.MessageSender, payload: CapturePayload) {
-    const tabId = await tabIdForPageMessage(sender, payload.href);
-    if (!tabId || !/^(https?:|blob:)/i.test(payload.url)) {
-      return;
+  function onRequestHeaders(details: chrome.webRequest.OnSendHeadersDetails): void {
+    if (extensionOrigin && details.initiator === extensionOrigin) { return; }
+    const headers: Record<string, string> = {};
+    let canUseRange = false;
+    for (const header of details.requestHeaders ?? []) {
+      const name = (header.name ?? "").trim().toLowerCase();
+      const value = (header.value ?? "").trim();
+      if (!name || !value) { continue; }
+      if (name === "range" && value.toLowerCase().startsWith("bytes=")) {
+        canUseRange = true;
+      } else if (!HEADER_BLOCKLIST.has(name)) {
+        headers[name] = value;
+      }
     }
-
-    const tab = await findTab(tabId);
-    addResource(payload.url, tabId, tab, payload.href ?? tab?.url ?? "", {
-      filename: resourceNameFromCapture(payload),
-      mime: payload.mime?.toLowerCase() || mimeFromUrl(payload.url),
-      size: 0,
-      supportsRange: false,
-      extraHeaders: selectAllowedHeaders(payload.requestHeaders),
-    });
+    setHeaderSnapshot(details.url, headers, details.tabId > 0 ? details.tabId : lastActiveTabId, canUseRange, 0, true);
   }
 
-  async function captureNetworkResource(details: chrome.webRequest.OnResponseStartedDetails) {
+  function onRedirected(details: chrome.webRequest.OnBeforeRedirectDetails): void {
+    if (extensionOrigin && details.initiator === extensionOrigin) { return; }
+    const from = toCanonicalUrl(details.url);
+    const to = toCanonicalUrl(details.redirectUrl);
+    if (!from || !to || from === to) { return; }
+    const hasChanged = redirectsByUrl.get(from) !== to;
+    redirectsByUrl.delete(from);
+    redirectsByUrl.set(from, to);
+    if (redirectsByUrl.size > RESOURCE_LIMIT) {
+      redirectsByUrl.delete(redirectsByUrl.keys().next().value!);
+    }
+    for (const tab of tabs.values()) { tab.onRedirect(from, to); }
+    if (hasChanged) { onResourcesChanged(); }
+  }
+
+  async function onResponseStarted(details: chrome.webRequest.OnResponseStartedDetails): Promise<void> {
+    if (extensionOrigin && details.initiator === extensionOrigin) { return; }
     const meta = toResponseMeta(details.responseHeaders);
-    if (details.statusCode >= 400 || meta.mime === "text/html" || meta.mime === "application/xhtml+xml") {
-      return;
-    }
-    meta.mime = mimeFromUrl(details.url) || meta.mime;
-    const responseSupportsRange = meta.supportsRange || details.statusCode === 206;
-    if (isCapturableUrl(details.url) && (meta.cookie || responseSupportsRange || meta.size > 0)) {
-      cache.setHeaderSnapshot(
+    if (details.statusCode >= 400 || meta.mime === "text/html" || meta.mime === "application/xhtml+xml") { return; }
+    meta.mime = toMimeFromUrl(details.url) || meta.mime;
+    const canUseRange = meta.canUseRange || details.statusCode === 206;
+    if (HTTP_URL_RE.test(details.url) && (meta.cookie || canUseRange || meta.size > 0 || meta.mime || meta.filename)) {
+      setHeaderSnapshot(
         details.url,
         meta.cookie ? { cookie: meta.cookie } : {},
         details.tabId > 0 ? details.tabId : lastActiveTabId,
-        responseSupportsRange,
+        canUseRange,
         meta.size,
+        false,
+        meta.mime,
+        meta.filename,
       );
     }
 
-    if (!shouldCapture(details.url, details.type, fileExtension(meta.filename || filenameFromUrl(details.url)), meta.mime)) {
-      return;
-    }
+    const ext = toFileExtension(meta.filename || toUrlFilename(details.url));
+    if (!HTTP_URL_RE.test(details.url) || (details.type !== "media" && !isCapturableResource(ext, meta.mime))) { return; }
 
-    const tabId = await tabIdForNetworkRequest(details);
-    if (!tabId) {
-      return;
-    }
-
+    const initiator = details.initiator && details.initiator !== "null" ? details.initiator : "";
+    const tabId = details.tabId > 0
+      ? details.tabId
+      : (headerSnapshotByUrl(details.url)?.tabId ?? (await tabIdByPageUrl(initiator)) ?? (await currentTabId()));
+    if (!tabId) { return; }
     const tab = await findTab(tabId);
-    addResource(details.url, tabId, tab, initiatorOf(details), {
-      filename: meta.filename || basenameOf(filenameFromUrl(details.url)) || "resource",
+    addResource(tabId, {
+      url: details.url,
+      pageUrl: initiator || tab?.url || "",
+      pageTitle: tab?.title ?? "",
+      filename: meta.filename || toBasename(toUrlFilename(details.url)) || "resource",
       mime: meta.mime,
       size: meta.size,
-      supportsRange: responseSupportsRange,
+      canUseRange,
     });
   }
 
-  async function sendBrowserDownload(downloadItem: chrome.downloads.DownloadItem) {
-    const finalUrl = downloadItem.finalUrl || downloadItem.url;
-    const matchedResource = cache.resourceByUrl(finalUrl) ?? cache.resourceByUrl(downloadItem.url);
-    const filename =
-      basenameOf(downloadItem.filename)
-      || basenameOf(matchedResource?.filename ?? "")
-      || basenameOf(filenameFromUrl(finalUrl))
-      || "resource";
-
-    const headerSnapshot = cache.headerSnapshotByUrl(finalUrl) ?? cache.headerSnapshotByUrl(downloadItem.url);
-    const headers = cache.headersForUrl(finalUrl, downloadItem.referrer);
-
-    return options.sendDesktopRequest<CommandResult>({
-      type: "create_task",
-      source: "download",
-      title: filename,
-      payload: {
-        url: finalUrl,
-        headers,
-        filename: filename,
-        size:
-          typeof downloadItem.totalBytes === "number" && downloadItem.totalBytes > 0
-            ? downloadItem.totalBytes
-            : matchedResource?.size || headerSnapshot?.size || 0,
-        supportsRange: Boolean(
-          matchedResource?.supportsRange
-          || headerSnapshot?.supportsRange
-          || downloadItem.canResume === true,
-        ),
-      },
+  async function addFromPage(
+    sender: chrome.runtime.MessageSender,
+    input: { url: string; href?: string; filename?: string; mime?: string; ext?: string; requestHeaders?: Record<string, string> },
+  ): Promise<void> {
+    const tabId = await tabIdForPageMessage(sender, input.href);
+    if (!tabId || !/^(https?:|blob:)/i.test(input.url)) { return; }
+    const tab = await findTab(tabId);
+    addResource(tabId, {
+      url: input.url,
+      pageUrl: input.href || tab?.url || "",
+      pageTitle: tab?.title ?? "",
+      filename: toCaptureFilename(input),
+      mime: input.mime?.toLowerCase() || toMimeFromUrl(input.url),
+      extraHeaders: toAllowedHeaders(input.requestHeaders),
     });
   }
 
-  async function sendHttpResourceToDesktop(resource: Resource): Promise<CommandResult> {
-    const spec = toResourceTaskOptions(resource);
-    const keys = keysForTab(resource.tabId);
-    const payload = keys.length > 0 ? { ...spec, decryptionKeys: keys } : spec;
+  function update(
+    tabId: number | undefined,
+    tracks: ReadonlyArray<{ url: string; mime?: string }>,
+    patch: MediaPatch,
+  ): void {
+    const applied = saveThumbnailFromPatch(patch);
+    let hasChanged = false;
+    if (tabId != null && tabId > 0) {
+      hasChanged = tabForId(tabId).update(tracks, applied);
+    } else {
+      for (const tab of tabs.values()) {
+        const hasMatch = tracks.some((t) => tab.resourceByUrl(t.url) !== null)
+          || (applied.partUrls?.some((u) => tab.resourceByUrl(u) !== null) ?? false);
+        if (hasMatch && tab.update(tracks, applied)) { hasChanged = true; }
+      }
+    }
+    if (hasChanged) { onResourcesChanged(); }
+  }
+
+  function addKey(tabId: number, base64Key: string): void {
+    if (tabId <= 0) { return; }
     try {
-      const result = await options.sendDesktopRequest<CommandResult>({
-        type: "create_task",
-        source: "resource",
-        title: spec.filename,
-        payload,
-      });
+      const bytes = Uint8Array.from(atob(base64Key), (c) => c.charCodeAt(0));
+      if (bytes.length !== 16 && bytes.length !== 32) { return; }
+      const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+      tabForId(tabId).addKey(hex);
+      scheduleResourceSave();
+    } catch { /* ignore invalid base64 */ }
+  }
 
+  function setResourcesSent(targets: ReadonlyArray<{ tabId: number; id: string }>): void {
+    let hasChanged = false;
+    for (const target of targets) {
+      if (tabs.get(target.tabId)?.setSent([target.id])) { hasChanged = true; }
+    }
+    if (hasChanged) { onResourcesChanged(); }
+  }
+
+  async function sendDesktopTask(
+    request: CreateTaskRequest,
+    sentTargets: ReadonlyArray<{ tabId: number; id: string }>,
+    successKey?: string,
+    errorKey = "errorSendFailed",
+  ): Promise<CommandResult> {
+    try {
+      const result = await sendDesktopRequest(request);
       if (result.ok) {
-        cache.setSent(resource.id);
-        return {
-          ...result,
-          message: result.message || chrome.i18n.getMessage("resourceSentToDesktop"),
-        };
+        setResourcesSent(sentTargets);
+        return successKey ? { ...result, message: result.message || chrome.i18n.getMessage(successKey) } : result;
       }
       return result;
     } catch (error) {
-      return {
-        ok: false,
-        message: error instanceof Error ? error.message : chrome.i18n.getMessage("errorSendFailed"),
-      };
+      return { ok: false, message: error instanceof Error ? error.message : chrome.i18n.getMessage(errorKey) };
     }
   }
 
-  async function sendResource(resourceId: string): Promise<CommandResult> {
-    const resource = cache.resourceById(resourceId) ?? null;
+  function sendHttpResource(resource: Resource, markSentId = resource.id): Promise<CommandResult> {
+    const keys = tabs.get(resource.tabId)?.keys() ?? [];
+    return sendDesktopTask(
+      {
+        type: "create_task",
+        source: "resource",
+        title: taskTitleForResources([resource]),
+        payload: {
+          url: resource.url,
+          headers: resource.requestHeaders,
+          filename: resource.toTaskName(),
+          size: resource.size,
+          supportsRange: resource.canUseRange,
+          ...(keys.length > 0 ? { decryptionKeys: keys } : {}),
+        },
+      },
+      [{ tabId: resource.tabId, id: markSentId }],
+      "resourceSentToDesktop",
+    );
+  }
+
+  function sendMergePair(pair: readonly Resource[]): Promise<CommandResult> {
+    return sendDesktopTask(
+      {
+        type: "create_task",
+        source: "resource_merge",
+        title: taskTitleForResources(pair, "merged-media"),
+        payload: {
+          resources: pair.map((r) => ({
+            url: r.url,
+            filename: r.toTaskName(),
+            mime: r.mime,
+            size: r.size,
+            headers: r.requestHeaders,
+            pageTitle: r.pageTitle,
+            supportsRange: r.canUseRange,
+          })),
+        },
+      },
+      pair.map((r) => ({ tabId: r.tabId, id: r.id })),
+      "mergeTaskSentToDesktop",
+      "errorMergeFailed",
+    );
+  }
+
+  async function sendSingleById(id: string, variantUrl?: string): Promise<CommandResult> {
+    const resource = resourceById(id);
     if (!resource) {
       return { ok: false, message: chrome.i18n.getMessage("errorResourceNotFound") };
     }
 
+    if (variantUrl) {
+      const variantHeaders = headersByUrl(variantUrl);
+      const requestHeaders = headerSnapshotByUrl(variantUrl)?.hasRequestHeaders
+        ? variantHeaders
+        : { ...resource.requestHeaders, ...variantHeaders };
+      const variant = resource.variants.find((item) => item.url === variantUrl);
+      const variantExt = toFileExtension(toUrlFilename(variantUrl));
+      const isParentMpd = isCatCatchMpd(resource.fileExtension, resource.mime);
+      const isNonManifestMedia = Boolean(variantExt) && !/^\d+$/.test(variantExt) && !isCatCatchM3u8(variantExt) && !isCatCatchMpd(variantExt);
+      const fallbackMime = isParentMpd || (resource.isManifest && isNonManifestMedia) ? "" : resource.mime;
+      const variantResource = new Resource({
+        tabId: resource.tabId,
+        url: variantUrl,
+        pageUrl: resource.pageUrl,
+        pageTitle: resource.pageTitle,
+        filename: toUrlFilename(variantUrl) || resource.filename,
+        mime: variant?.mime || toMimeFromUrl(variantUrl) || fallbackMime,
+        size: 0,
+        canUseRange: resource.canUseRange,
+        requestHeaders,
+        mediaLabel: resource.mediaLabel,
+      });
+      return sendHttpResource(variantResource, resource.id);
+    }
+
     if (resource.url.startsWith("blob:")) {
-      try {
-        await downloadResourceViaBrowser(resource);
-        cache.setSent(resource.id);
-        return { ok: true, message: chrome.i18n.getMessage("resourceSentToBrowser") };
-      } catch (error) {
-        return { ok: false, message: error instanceof Error ? error.message : chrome.i18n.getMessage("errorSendFailed") };
+      if (!chrome.downloads?.download) {
+        return { ok: false, message: chrome.i18n.getMessage("errorSendFailed") };
+      }
+      return new Promise<CommandResult>((resolve) => {
+        chrome.downloads.download({ url: resource.url, filename: resource.toTaskName() }, (downloadId) => {
+          const lastError = chrome.runtime.lastError;
+          if (lastError) {
+            resolve({ ok: false, message: lastError.message || chrome.i18n.getMessage("errorSendFailed") });
+            return;
+          }
+          if (typeof downloadId !== "number") {
+            resolve({ ok: false, message: chrome.i18n.getMessage("errorBrowserNoDownloadId") });
+            return;
+          }
+          setResourcesSent([{ tabId: resource.tabId, id: resource.id }]);
+          resolve({ ok: true, message: chrome.i18n.getMessage("resourceSentToBrowser") });
+        });
+      }).catch((error: unknown) => ({
+        ok: false,
+        message: error instanceof Error ? error.message : chrome.i18n.getMessage("errorSendFailed"),
+      }));
+    }
+
+    return sendHttpResource(resource);
+  }
+
+  async function send(
+    ids: readonly string[],
+    sendOptions?: { mode?: SendMode; variantUrl?: string },
+  ): Promise<CommandResult> {
+    const uniqueIds = [...new Set(ids.filter(Boolean))];
+    if (uniqueIds.length === 0) {
+      return { ok: false, message: chrome.i18n.getMessage("errorResourceNotFound") };
+    }
+
+    const mode: SendMode = sendOptions?.variantUrl ? "single" : (sendOptions?.mode ?? "auto");
+    if (mode === "merge") {
+      const resources = uniqueIds.map((id) => resourceById(id)).filter((r): r is Resource => r !== null);
+      if (mergeBlockReason(resources) !== null) {
+        return { ok: false, message: chrome.i18n.getMessage("errorResourcesNotMergeable") };
+      }
+      return sendMergePair(sortResourcesForMerge(resources));
+    }
+
+    if (uniqueIds.length === 1) {
+      return sendSingleById(uniqueIds[0], sendOptions?.variantUrl);
+    }
+
+    const tasks: Array<Promise<CommandResult>> = [];
+    const mergedVideoIds = new Set<string>();
+    const consumedAudioIds = new Set<string>();
+    if (mode === "auto") {
+      const touchedTabIds = new Set<number>();
+      for (const id of uniqueIds) {
+        const tabId = resourceById(id)?.tabId;
+        if (tabId != null && !touchedTabIds.has(tabId)) {
+          touchedTabIds.add(tabId);
+          tabs.get(tabId)?.toPopupData();
+        }
+      }
+
+      const idSet = new Set(uniqueIds);
+      for (const id of uniqueIds) {
+        const res = resourceById(id);
+        const audio = res?.pairedAudio;
+        if (res && audio && !mergedVideoIds.has(res.id) && idSet.has(audio.id) && mergeBlockReason([res, audio]) === null) {
+          mergedVideoIds.add(res.id);
+          consumedAudioIds.add(audio.id);
+          tasks.push(sendMergePair(sortResourcesForMerge([res, audio])));
+        }
+      }
+    }
+    for (const id of uniqueIds) {
+      if (!mergedVideoIds.has(id) && !consumedAudioIds.has(id)) {
+        tasks.push(sendSingleById(id));
       }
     }
 
-    return sendHttpResourceToDesktop(resource);
-  }
-
-  // Twitter / Bilibili CDNs 403 without Referer; cat-catch's addMedia path doesn't carry one.
-  function setMissingReferer(resource: Resource, fallback: string): void {
-    if (!fallback || resource.requestHeaders.referer || resource.referer) { return; }
-    resource.requestHeaders = { ...resource.requestHeaders, referer: fallback };
-    resource.referer = fallback;
-  }
-
-  // Strategy already proved this URL belongs to the active video, so we must dispatch
-  // something — desktop range-probes whatever metadata we can't fill in. The synthesized
-  // row goes into the cache so setSent can find it and a later webRequest event can merge
-  // real size/headers into it.
-  async function resourceForMediaUrl(url: string, tabId: number, fallbackTitle: string, fallbackPageUrl: string): Promise<Resource> {
-    const id = `${tabId}:${urlWithoutHash(url, true)}`;
-
-    const direct = cache.resourceById(id);
-    if (direct) {
-      setMissingReferer(direct, fallbackPageUrl);
-      return direct;
+    const results = await Promise.all(tasks);
+    const okCount = results.filter((r) => r.ok).length;
+    const failedCount = results.length - okCount;
+    if (failedCount === 0) {
+      return { ok: true, message: chrome.i18n.getMessage("resourcesSentSummary", [String(okCount)]) };
     }
-
-    const waited = await cache.waitForResource(id, 1500);
-    if (waited) {
-      setMissingReferer(waited, fallbackPageUrl);
-      return waited;
+    if (okCount === 0) {
+      return { ok: false, message: chrome.i18n.getMessage("errorSendResourcesFailed", [String(failedCount)]) };
     }
-
-    const snapshot = cache.headerSnapshotByUrl(url);
-    const headers = cache.headersForUrl(url, fallbackPageUrl);
-    const referer = headers.referer || "";
-    const synthesized: Resource = {
-      id,
-      tabId,
-      url,
-      pageTitle: fallbackTitle,
-      pageUrl: fallbackPageUrl,
-      filename: basenameOf(filenameFromUrl(url)) || "resource",
-      mime: mimeFromUrl(url),
-      size: 0,
-      supportsRange: Boolean(snapshot?.supportsRange),
-      referer,
-      requestHeaders: headers,
-      capturedAt: Date.now(),
-    };
-    cache.add(synthesized);
-    console.warn(
-      "[GD Bridge] resourceForMediaUrl synthesized fallback (no webRequest row within 1500ms)",
-      { url: synthesized.url, hasSnapshot: Boolean(snapshot), hasReferer: Boolean(referer) },
-    );
-    return synthesized;
+    return { ok: false, isPartial: true, message: chrome.i18n.getMessage("resourcesSentPartial", [String(okCount), String(failedCount)]) };
   }
 
-  async function downloadPageMedia(sender: chrome.runtime.MessageSender, payload: ClickPayload): Promise<CommandResult> {
-    const tabId = await tabIdForPageMessage(sender, payload.href);
+  async function sendPageMedia(
+    sender: chrome.runtime.MessageSender,
+    input: { selection: Selection; href: string; title: string; mediaLabel?: string },
+  ): Promise<CommandResult> {
+    const tabId = await tabIdForPageMessage(sender, input.href);
     if (!tabId) {
       return { ok: false, message: chrome.i18n.getMessage("errorNoActiveTab") };
     }
-
-    const selection = payload.selection;
+    const selection = input.selection;
     if (!selection || typeof selection !== "object") {
       return { ok: false, message: chrome.i18n.getMessage("errorInvalidDownloadRequest") };
     }
-    const fallbackPageUrl = payload.href || "";
+
+    function addSelectionResource(rawUrl: string): Resource {
+      const tab = tabForId(tabId!);
+      const url = toFinalUrl(rawUrl) || rawUrl;
+      const existing = tab.resourceByUrl(url);
+      if (existing) {
+        if (input.mediaLabel && tab.update([{ url: existing.url }], { mediaLabel: input.mediaLabel })) {
+          onResourcesChanged();
+        }
+        return existing;
+      }
+      const snapshot = headerSnapshotByUrl(url);
+      return addResource(tabId!, {
+        url,
+        pageUrl: input.href || "",
+        pageTitle: input.title || sender.tab?.title || "",
+        filename: snapshot?.filename || toBasename(toUrlFilename(url)) || "resource",
+        mime: toMimeFromUrl(url) || snapshot?.mime || "",
+        mediaLabel: input.mediaLabel,
+      });
+    }
 
     if (selection.kind === "single" || selection.kind === "stream") {
-      if (!selection.url) {
-        return { ok: false, message: chrome.i18n.getMessage("errorInvalidDownloadRequest") };
-      }
-      const resource = await resourceForMediaUrl(selection.url, tabId, payload.title, fallbackPageUrl);
-      const result = await sendHttpResourceToDesktop(resource);
-      await openActionPopup(result);
-      return result;
+      if (!selection.url) { return { ok: false, message: chrome.i18n.getMessage("errorInvalidDownloadRequest") }; }
+      return sendHttpResource(addSelectionResource(selection.url));
     }
-
     if (selection.kind === "merge") {
-      if (!selection.video || !selection.audio) {
-        return { ok: false, message: chrome.i18n.getMessage("errorInvalidMergeRequest") };
-      }
-      const [video, audio] = await Promise.all([
-        resourceForMediaUrl(selection.video, tabId, payload.title, fallbackPageUrl),
-        resourceForMediaUrl(selection.audio, tabId, payload.title, fallbackPageUrl),
-      ]);
-      const result = await sendMergeResources([video, audio]);
-      await openActionPopup(result);
-      return result;
+      if (!selection.video || !selection.audio) { return { ok: false, message: chrome.i18n.getMessage("errorInvalidMergeRequest") }; }
+      return sendMergePair([addSelectionResource(selection.video), addSelectionResource(selection.audio)]);
     }
-
     if (selection.kind === "external") {
-      if (!selection.pageUrl) {
-        return { ok: false, message: chrome.i18n.getMessage("errorInvalidDownloadRequest") };
-      }
-      const result = await sendExternalDownload(selection, payload.title, fallbackPageUrl);
-      await openActionPopup(result);
-      return result;
+      if (!selection.pageUrl) { return { ok: false, message: chrome.i18n.getMessage("errorInvalidDownloadRequest") }; }
+      return sendDesktopTask(
+        {
+          type: "create_task",
+          source: "page_media",
+          title: "",
+          payload: {
+            url: selection.pageUrl,
+            pageUrl: input.href || selection.pageUrl,
+            pageTitle: input.title || "",
+            headers: headersByUrl(selection.pageUrl),
+          },
+        },
+        [],
+      );
     }
-
     return { ok: false, message: chrome.i18n.getMessage("errorUnknownDownloadType") };
   }
 
-  // The desktop's yt-dlp extracts the media from the page URL; forward login cookies for gated videos.
-  async function sendExternalDownload(
-    selection: { pageUrl: string },
-    title: string,
-    fallbackPageUrl: string,
-  ): Promise<CommandResult> {
-    return options.sendDesktopRequest<CommandResult>({
-      type: "create_task",
-      source: "page_media",
-      title: title || "",
-      payload: {
-        url: selection.pageUrl,
-        pageUrl: fallbackPageUrl || selection.pageUrl,
-        pageTitle: title || "",
-        headers: cache.headersForUrl(selection.pageUrl),
-      },
-    }, 120_000);
-  }
-
-  function mergeOutputTitle(resources: Resource[]): string {
-    const pageTitle = (resources[0]?.pageTitle ?? "").trim();
-    if (pageTitle) {
-      return pageTitle;
-    }
-
-    const firstFileName = basenameOf(resources[0]?.filename || filenameFromUrl(resources[0]?.url || ""));
-    if (firstFileName) {
-      const extension = fileExtension(firstFileName);
-      return extension ? firstFileName.slice(0, -(extension.length + 1)) : firstFileName;
-    }
-
-    return "merged-media";
-  }
-
-  async function sendMergeResources(resources: Resource[]): Promise<CommandResult> {
-    if (resources.length !== 2) {
-      return { ok: false, message: chrome.i18n.getMessage("errorMergeRequiresTwoResources") };
-    }
+  // Both download entry points share one payload shape: the browser's DownloadItem in
+  // Chromium, and the response metadata Firefox exposes before the item exists.
+  async function sendDownload(spec: {
+    url: string;
+    filename?: string;
+    size?: number;
+    canUseRange?: boolean;
+    pageUrl?: string;
+  }): Promise<CommandResult | null> {
+    const finalUrl = toFinalUrl(spec.url) || spec.url;
+    const matched = resourceByUrl(finalUrl) ?? resourceByUrl(spec.url);
+    const snapshot = headerSnapshotByUrl(finalUrl) ?? headerSnapshotByUrl(spec.url);
+    const filename = toBasename(spec.filename ?? "")
+      || toBasename(matched?.filename ?? "")
+      || toBasename(toUrlFilename(finalUrl))
+      || "resource";
+    const size = spec.size && spec.size > 0 ? spec.size : matched?.size || snapshot?.size || 0;
     try {
-      const result = await options.sendDesktopRequest<CommandResult>({
+      return await sendDesktopRequest({
         type: "create_task",
-        source: "resource_merge",
-        title: mergeOutputTitle(resources),
+        source: "download",
+        title: filename,
         payload: {
-          resources: resources.map((resource) => ({
-            url: resource.url,
-            filename: taskNameForResource(resource),
-            mime: resource.mime,
-            size: resource.size,
-            headers: resource.requestHeaders,
-            pageTitle: resource.pageTitle,
-            supportsRange: resource.supportsRange,
-          })),
+          url: finalUrl,
+          headers: headersByUrl(finalUrl, spec.pageUrl ?? ""),
+          filename,
+          size,
+          supportsRange: Boolean(spec.canUseRange || matched?.canUseRange || snapshot?.canUseRange),
         },
       });
-      if (result.ok) {
-        resources.forEach((resource) => cache.setSent(resource.id));
-        return { ...result, message: result.message || chrome.i18n.getMessage("mergeTaskSentToDesktop") };
+    } catch {
+      return null;
+    }
+  }
+
+  async function routeBrowserDownload(item: chrome.downloads.DownloadItem): Promise<CommandResult | null> {
+    return sendDownload({
+      url: item.finalUrl || item.url,
+      filename: item.filename,
+      size: typeof item.totalBytes === "number" ? item.totalBytes : 0,
+      canUseRange: item.canResume === true,
+      pageUrl: item.referrer,
+    });
+  }
+
+  function remove(filter: {
+    ids?: readonly string[];
+    scope?: ResourceScope;
+    activeTabId?: number | null;
+    isSentOnly?: boolean;
+  }): number {
+    let removed = 0;
+    if (filter.ids !== undefined) {
+      for (const [tabId, tab] of tabs) {
+        const count = tab.remove(filter.ids, true);
+        if (count > 0) {
+          removed += count;
+          if (tab.isEmpty) { tabs.delete(tabId); }
+        }
       }
-      return result;
+      if (removed > 0) { onResourcesChanged(); }
+      return removed;
+    }
+
+    for (const [tabId, tab] of tabs) {
+      if (filter.scope === "current" && tabId !== filter.activeTabId) { continue; }
+      if (filter.scope === "other" && tabId === filter.activeTabId) { continue; }
+      removed += filter.isSentOnly ? tab.clearSent() : tab.clear();
+      if (tab.isEmpty) { tabs.delete(tabId); }
+    }
+    if (removed > 0) { onResourcesChanged(); }
+    return removed;
+  }
+
+  async function openMediaAccess(ids: readonly string[]): Promise<boolean> {
+    if (!chrome.declarativeNetRequest?.updateSessionRules) { return false; }
+    const itemByKey = new Map<string, Resource | null>();
+    for (const rawId of ids) {
+      if (!rawId) { continue; }
+      const resource = resourceById(rawId);
+      const key = resource?.id ?? rawId;
+      if (itemByKey.has(key)) { continue; }
+      if (!mediaAccessRules.has(key) && (!resource || !HTTP_URL_RE.test(resource.url) || !toHost(resource.url))) {
+        return false;
+      }
+      itemByKey.set(key, resource);
+    }
+    if (itemByKey.size === 0) { return false; }
+
+    const readies: Array<Promise<boolean>> = [];
+    const incrementedKeys: string[] = [];
+    const addedKeys: Array<{ key: string; ruleId: number }> = [];
+    const addRules: chrome.declarativeNetRequest.Rule[] = [];
+
+    for (const [key, resource] of itemByKey) {
+      const existing = mediaAccessRules.get(key);
+      if (existing) {
+        existing.refs += 1;
+        incrementedKeys.push(key);
+        readies.push(existing.ready);
+        continue;
+      }
+      const res = resource!;
+      const ruleId = nextMediaAccessRuleId++;
+      const requestHeaders: chrome.declarativeNetRequest.ModifyHeaderInfo[] = [];
+      for (const name of MEDIA_ACCESS_HEADERS) {
+        const value = res.requestHeaders[name];
+        if (value) { requestHeaders.push({ header: name, operation: "set", value }); }
+      }
+      addedKeys.push({ key, ruleId });
+      addRules.push({
+        id: ruleId,
+        action: {
+          type: "modifyHeaders",
+          ...(requestHeaders.length > 0 ? { requestHeaders } : {}),
+          responseHeaders: [{ header: "Access-Control-Allow-Origin", operation: "set", value: "*" }],
+        },
+        condition: {
+          ...(extensionHost ? { initiatorDomains: [extensionHost] } : {}),
+          resourceTypes: ["media", "xmlhttprequest"],
+          ...(res.url.length <= 1024 && !res.url.includes("|")
+            ? { urlFilter: res.url }
+            : { requestDomains: [toHost(res.url)] }),
+        },
+      });
+    }
+
+    if (addRules.length > 0) {
+      const batchReady = chrome.declarativeNetRequest.updateSessionRules({
+        removeRuleIds: addRules.map((r) => r.id),
+        addRules,
+      }).then(() => true, () => {
+        for (const { key, ruleId } of addedKeys) {
+          if (mediaAccessRules.get(key)?.ruleId === ruleId) { mediaAccessRules.delete(key); }
+        }
+        return false;
+      });
+      for (const { key, ruleId } of addedKeys) {
+        mediaAccessRules.set(key, { ruleId, refs: 1, ready: batchReady });
+      }
+      readies.push(batchReady);
+    }
+
+    const outcomes = await Promise.all(readies);
+    if (!outcomes.every(Boolean)) {
+      if (incrementedKeys.length > 0) {
+        await closeMediaAccess(incrementedKeys);
+      }
+      return false;
+    }
+    return true;
+  }
+
+  async function closeMediaAccess(ids?: readonly string[]): Promise<void> {
+    if (!chrome.declarativeNetRequest?.updateSessionRules || mediaAccessRules.size === 0) { return; }
+    let removedEntries: Array<{ ruleId: number; ready: Promise<boolean> }> = [];
+    if (ids === undefined) {
+      removedEntries = [...mediaAccessRules.values()];
+      mediaAccessRules.clear();
+    } else {
+      const targetKeys = new Set<string>();
+      for (const rawId of ids) {
+        if (!rawId) { continue; }
+        targetKeys.add(mediaAccessRules.has(rawId) ? rawId : (resourceById(rawId)?.id ?? rawId));
+      }
+      for (const key of targetKeys) {
+        const existing = mediaAccessRules.get(key);
+        if (existing && --existing.refs <= 0) {
+          mediaAccessRules.delete(key);
+          removedEntries.push(existing);
+        }
+      }
+    }
+    if (removedEntries.length > 0) {
+      await Promise.allSettled(removedEntries.map((entry) => entry.ready));
+      await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: removedEntries.map((e) => e.ruleId) }).catch(() => {});
+    }
+  }
+
+  async function probe(id: string, patch?: MediaPatch): Promise<CommandResult> {
+    const resource = resourceById(id);
+    if (!resource) {
+      return { ok: false, message: chrome.i18n.getMessage("errorResourceNotFound") };
+    }
+
+    if (patch !== undefined) {
+      const tab = tabs.get(resource.tabId);
+      if (!tab) { return { ok: false, message: chrome.i18n.getMessage("errorResourceNotFound") }; }
+      const isAudio = (!resource.hasVideo && (resource.hasAudio || resource.kind === "audio"))
+        || (patch.hasAudio === true && !patch.hasVideo);
+      const applied = isAudio
+        ? { ...patch, thumbnailDataUrl: undefined, thumbnailId: undefined }
+        : saveThumbnailFromPatch(patch);
+      tab.setProbed(resource.id, applied);
+      onResourcesChanged();
+      return { ok: true };
+    }
+
+    await openMediaAccess([resource.id]);
+    let parsedPatch: MediaPatch | undefined;
+    try {
+      const response = await fetch(resource.url, { signal: AbortSignal.timeout(MANIFEST_PROBE_TIMEOUT_MS) });
+      if (!response.ok) {
+        return { ok: false, message: `HTTP ${response.status}` };
+      }
+      parsedPatch = await readMediaHead(response, { url: response.url || resource.url, status: response.status });
+      return parsedPatch ? { ok: true } : { ok: false, message: "Unsupported manifest" };
     } catch (error) {
-      return { ok: false, message: error instanceof Error ? error.message : chrome.i18n.getMessage("errorMergeFailed") };
+      return { ok: false, message: error instanceof Error ? error.message : String(error) };
+    } finally {
+      if (tabs.get(resource.tabId)?.setProbed(resource.id, parsedPatch)) {
+        onResourcesChanged();
+      }
+      await closeMediaAccess([resource.id]);
     }
   }
 
-  async function mergeResources(resourceIds: string[]): Promise<CommandResult> {
-    const ids = [...new Set(resourceIds.filter(Boolean))];
-    const resources = ids
-      .map((resourceId) => cache.resourceById(resourceId) ?? null)
-      .filter((resource): resource is Resource => resource != null);
-
-    if (!canUseOnlineMergeSelection(resources)) {
-      return { ok: false, message: chrome.i18n.getMessage("errorResourcesNotMergeable") };
-    }
-
-    return sendMergeResources(sortResourcesForOnlineMerge(resources));
-  }
-
-  function buildPopupStateData(resolvedTabId: number | null, activeTab: chrome.tabs.Tab | null) {
-    const canCaptureCurrentTab = Boolean(activeTab?.url && isCapturableUrl(activeTab.url));
+  function buildPopupStateData(activeTabId: number | null, activeTab: chrome.tabs.Tab | null) {
     let resourceState: ResourceCollectionState = "ready";
-    let resourceStateMessage = chrome.i18n.getMessage("waitingForResourceCapture");
-    if (!loadedFromStorage) {
+    if (!isLoaded) {
       resourceState = "restoring";
-      resourceStateMessage = chrome.i18n.getMessage("restoringCatCatchResources");
-    } else if (!canCaptureCurrentTab) {
+    } else if (!activeTab?.url || !HTTP_URL_RE.test(activeTab.url)) {
       resourceState = "unavailable";
-      resourceStateMessage = chrome.i18n.getMessage("tabNotSupportResourceBridge");
     }
+
+    const currentResources = activeTabId != null ? (tabs.get(activeTabId)?.toPopupData() ?? []) : [];
+    const otherResources: ResourceData[] = [];
+    for (const [tabId, tab] of tabs) {
+      if (tabId !== activeTabId) {
+        otherResources.push(...tab.toPopupData());
+      }
+    }
+    otherResources.sort((a, b) => b.capturedAt - a.capturedAt);
 
     return {
       resourceState,
-      resourceStateMessage,
-      currentResources: resolvedTabId == null ? [] : cache.resourcesForTab(resolvedTabId),
-      otherResources: cache.otherResources(resolvedTabId),
-      activePageDomain: domainFromUrl(activeTab?.url ?? ""),
+      currentResources,
+      otherResources,
+      activePageDomain: toHost(activeTab?.url ?? ""),
     };
   }
 
-  function onTabRemoved(tabId: number) {
-    cache.clearTab(tabId);
-    keysByTab.delete(tabId);
-    if (lastActiveTabId === tabId) {
-      void setLastActiveTab(null);
-    }
-  }
-
-  function onNavigationCommitted(details: chrome.webNavigation.WebNavigationTransitionCallbackDetails) {
-    if (details.tabId <= 0 || details.frameId !== 0) {
-      return;
-    }
-    cache.clearTab(details.tabId);
-    keysByTab.delete(details.tabId);
-  }
-
-  function onRequestHeaders(details: chrome.webRequest.OnSendHeadersDetails) {
-    const headers = selectAllowedHeaders(Object.fromEntries((details.requestHeaders ?? []).map((header) => [header.name ?? "", header.value ?? ""])));
-    const supportsRange = (details.requestHeaders ?? []).some((header) => header.name?.toLowerCase() === "range" && String(header.value ?? "").toLowerCase().startsWith("bytes="));
-    cache.setHeaderSnapshot(details.url, headers, details.tabId > 0 ? details.tabId : lastActiveTabId, supportsRange);
-  }
-
-  const keysByTab = new Map<number, Set<string>>();
-
-  function base64ToHex(b64: string): string {
-    try {
-      const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-      if (bytes.length !== 16 && bytes.length !== 32) { return ""; }
-      return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-    } catch { return ""; }
-  }
-
-  function addKey(tabId: number, base64Key: string): void {
-    const hex = base64ToHex(base64Key);
-    if (!hex) { return; }
-    let keys = keysByTab.get(tabId);
-    if (!keys) { keys = new Set(); keysByTab.set(tabId, keys); }
-    keys.add(hex);
-  }
-
-  function keysForTab(tabId: number): string[] {
-    return [...(keysByTab.get(tabId) ?? [])];
-  }
-
-  function videoResourcesByTab(tabId: number): Array<{ url: string; mime: string; capturedAt: number }> {
-    return cache.resourcesForTab(tabId)
-      .filter((r) => isCatCatchMedia(fileExtension(filenameFromUrl(r.url)), r.mime))
-      .map((r) => ({ url: r.url, mime: r.mime, capturedAt: r.capturedAt }));
+  function videoUrlsByTab(tabId: number): Array<{ url: string; mime: string; capturedAt: number }> {
+    const tab = tabs.get(tabId);
+    if (!tab) { return []; }
+    return tab.resources()
+      .filter((r) => isCatCatchMedia(r.fileExtension, r.mime))
+      .map((r) => ({ url: r.url, mime: r.toAttributionMime(), capturedAt: r.capturedAt }));
   }
 
   return {
-    buildPopupStateData,
-    captureNetworkResource,
-    capturePageResource,
-    downloadPageMedia,
-    flushState,
-    enrichResource: (...args: Parameters<typeof cache.enrichResource>) => cache.enrichResource(...args),
-    enrichTabPoster: (tabId: number, posterUrl: string) =>
-      cache.enrichTabPoster(tabId, posterUrl),
-    headersForUrl: (url: string, fallbackReferer?: string) => cache.headersForUrl(url, fallbackReferer),
-    sendBrowserDownload,
-    onNavigationCommitted,
+    load,
+    flush,
+    clear,
     onRequestHeaders,
-    onTabRemoved,
-    loadPersistentState,
-    refreshActiveTabFromBrowser,
-    currentTabId,
-    mergeResources,
+    onRedirected,
+    onResponseStarted,
+    addFromPage,
+    update,
     addKey,
-    sendResource,
+    send,
+    sendPageMedia,
+    routeBrowserDownload,
+    sendDownload,
+    remove,
+    probe,
+    openMediaAccess,
+    closeMediaAccess,
+    buildPopupStateData,
+    currentTabId,
     setLastActiveTab,
-    videoResourcesByTab,
+    refreshActiveTabFromBrowser,
+    headersByUrl,
+    thumbnails,
+    videoUrlsByTab,
+    resourceById,
+    resourceByUrl,
   };
 }

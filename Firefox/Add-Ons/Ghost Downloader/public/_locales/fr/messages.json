@@ -8,10 +8,10 @@
   "ffmpegConsentAllow": {
     "message": "Envoyer cette fois"
   },
-  "extensionDescription": {
-    "message": "Extension non officielle de Dox pour gérer les tâches de Ghost Downloader et lui envoyer des ressources depuis le navigateur."
-  },
   "extensionName": {
     "message": "Extension de navigateur pour Ghost Downloader (édition Dox)"
+  },
+  "extensionDescription": {
+    "message": "Extension non officielle de Dox pour gérer les tâches de Ghost Downloader et lui envoyer des ressources depuis le navigateur."
   }
 }

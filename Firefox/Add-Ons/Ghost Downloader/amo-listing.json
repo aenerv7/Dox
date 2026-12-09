@@ -20,11 +20,11 @@
   "requires_payment": false,
   "version": {
     "compatibility": ["firefox"],
-    "approval_notes": "Independent GPLv3 fork for desktop Firefox only. Version 1.0.1 restores upstream private-window support: the manifest no longer blocks private browsing, and private tabs use the same handoff and online FFmpeg approval flow as normal windows. Earlier fixes remain: popup theme from first paint, stable empty states, and handoff before the native save dialog. Webpages and recording tools may request online FFmpeg processing, but each transfer to https://ffmpeg.bmmmd.com/ requires separate approval in the extension; dismissal or refusal sends nothing to that site. See BUILD.md in the source archive for tool versions and steps to reproduce the submitted build.",
+    "approval_notes": "Independent GPLv3 fork of the Ghost Downloader browser extension, built for desktop Firefox 140 and later. This release syncs upstream 2.4.1: reworked resource model and popup messaging, desktop connection and offline queue changes, and media attribution fixes. The Dox changes remain: a blocking webRequest response listener hands identifiable downloads to the paired local desktop app before Firefox opens its save dialog and cancels the response only after the desktop or its offline queue accepts; the toolbar panel restores the saved theme before first paint; the shared empty state keeps its position when switching tabs. Every transfer to https://ffmpeg.bmmmd.com/ still requires separate approval in an extension page, and dismissing that prompt sends nothing. The source archive is attached; BUILD.md lists tool versions and build steps.",
     "license": "GPL-3.0-only",
     "release_notes": {
-      "zh-CN": "面板背景闪烁、三个页签的空状态跳动、部分下载接管时仍弹出 Firefox 保存对话框，均沿用上一版修复。此版恢复上游行为：扩展可在隐私窗口运行，其中的任务、资源和在线 FFmpeg 确认按同一流程处理。",
-      "en-US": "Carries the earlier fixes for panel theme flashing, shifting empty states, and native save dialogs on eligible intercepted downloads. Restores upstream behaviour: the extension runs in private windows, with the same handoff and online FFmpeg approval flow."
+      "zh-CN": "同步上游 2.4.1：资源模型与弹窗通信重构、断线重连与离线队列改进、媒体按钮可拖动并按站点记忆位置，以及直链视频提示和资源归类的修正。保留 Dox 的三项修复（面板首帧主题、空状态不跳动、保存对话框出现前接管下载）和在线 FFmpeg 的逐次确认。页签与操作方式不变。",
+      "en-US": "Syncs upstream 2.4.1: reworked resource model and popup messaging, better reconnection and offline queueing, a draggable media button with per-site position, and fixes for direct-link video hints and resource attribution. Keeps the Dox fixes (theme on first paint, empty states that stay in place, handoff before the save dialog) and per-transfer approval for the online FFmpeg tool. Tabs and actions are unchanged."
     }
   }
 }

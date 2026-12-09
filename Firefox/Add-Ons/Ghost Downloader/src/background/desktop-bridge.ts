@@ -1,588 +1,791 @@
-import {CANDIDATE_PORTS, DEFAULT_SERVER_URL} from "../shared/constants";
-import type {DesktopConnectionState, CommandResult, TaskSummary,} from "../shared/types";
+import type {CommandResult, DesktopConnectionState, TaskAction, TaskSummary} from "../shared/types";
 import {
-  PAIR_TOKEN_KEY,
-  PROTOCOL_VERSION,
-  RECONNECT_ALARM,
-  SERVER_URL_KEY,
-  SHOULD_AUTO_SELECT_PORT_KEY,
+  CANDIDATE_PORTS, DEFAULT_SERVER_URL, PAIR_TOKEN_KEY, PROTOCOL_VERSION,
+  RECONNECT_ALARM, SERVER_URL_KEY, SHOULD_AUTO_SELECT_PORT_KEY,
 } from "./constants";
-import {loadLocalState, saveLocalState} from "./chrome-helpers";
+import {loadLocalState, loadSessionState, saveLocalState, saveSessionState} from "./chrome-helpers";
 
-type PendingRequest = {
-  resolve: (value: any) => void;
-  reject: (reason?: unknown) => void;
-  timeoutId: number;
+export type CreateTaskRequest = {
+  type: "create_task";
+  source: "download" | "resource" | "resource_merge" | "page_media";
+  title: string;
+  draft?: boolean;
+  requestId?: string;
+  payload: Record<string, unknown>;
 };
 
-type PairingResponse = {
-  type?: string;
-  ok?: boolean;
-  token?: string;
-  message?: string;
+export type TaskActionRequest = {
+  type: "task_action";
+  taskId: string;
+  action: Exclude<TaskAction, "open_when_done">;
+  requestId?: string;
 };
 
-type ProbeHandlers = {
-  onOpen: (socket: WebSocket) => void;
-  isAnswer: (message: Record<string, any>) => boolean;
-  shouldHoldFallbacksOnPrimaryOpen?: boolean;
-  timeoutMs?: number;
-};
+export type DesktopRequest = CreateTaskRequest | TaskActionRequest;
 
-type ProbeResult =
-  | { kind: "answered"; socket: WebSocket; message: Record<string, any>; url: string }
-  | { kind: "lost"; reason: "closed" | "timeout" | "aborted"; hasReachedDesktop: boolean; hasFailedError: boolean };
-
-const PAIRING_TIMEOUT_MS = 60000;
-const DEFAULT_REQUEST_TIMEOUT_MS = 12000;
-const HAPPY_EYEBALLS_DELAY_MS = 150;
-const MISSING_PAIRING_MESSAGE = chrome.i18n.getMessage("pendingPairing");
-
-function toFallbackUrls(primaryUrl: string, shouldAutoSelect: boolean): string[] {
-  if (!shouldAutoSelect) {
-    return [];
-  }
-  try {
-    const parsed = new URL(primaryUrl);
-    if (parsed.hostname !== "127.0.0.1" && parsed.hostname !== "localhost") {
-      return [];
-    }
-    const primaryPort = Number(parsed.port);
-    const suffix = `${parsed.pathname === "/" && !primaryUrl.endsWith("/") ? "" : parsed.pathname}${parsed.search}`;
-    return CANDIDATE_PORTS
-      .filter((port) => port !== primaryPort)
-      .map((port) => `${parsed.protocol}//${parsed.hostname}:${port}${suffix}`);
-  } catch {
-    return [];
-  }
-}
-
-export type DesktopBridgeSnapshot = {
+type DesktopBridgeSnapshot = {
   connectionState: DesktopConnectionState;
   connectionMessage: string;
   desktopVersion: string;
   token: string;
   serverUrl: string;
   tasks: TaskSummary[];
+  pendingTaskCount: number;
 };
 
-export interface DesktopBridgeOptions {
-  onTaskSnapshotChanged?: (tasks: TaskSummary[]) => void;
-  onConnected?: () => void;
+type DesktopBridgeOptions = {
+  onStateChanged?: (snapshot: DesktopBridgeSnapshot) => void;
+  onWakeRequested?: () => boolean;
+  onPopupRequested?: () => void;
+};
+
+type SocketResult = CommandResult & { isDrafted?: boolean };
+type IdleBlock = "unauthorized" | "rejected";
+
+type DialingPhase = {
+  kind: "dialing";
+  mode: "hello" | "pair";
+  isAuthenticating: boolean;
+  done: Promise<CommandResult>;
+  close: () => void;
+};
+
+type ConnectedSession = {
+  kind: "connected";
+  socket: WebSocket;
+  version: string;
+  tasks: TaskSummary[];
+  pendingRequests: Map<string, (result: SocketResult) => void>;
+  isFlushing: boolean;
+};
+
+type Phase = { kind: "idle"; block?: IdleBlock } | DialingPhase | ConnectedSession;
+
+const PAIRING_TIMEOUT_MS = 60_000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 12_000;
+const PAGE_MEDIA_REQUEST_TIMEOUT_MS = 120_000;
+const HAPPY_EYEBALLS_DELAY_MS = 80;
+const PROBE_TIMEOUT_MS = 600;
+// Chromium's per-process WebSocket throttler delays handshakes up to 5s after repeated failures;
+// closing earlier counts as another failure and traps subsequent retries until browser restart.
+const CONNECT_TIMEOUT_MS = 6_500;
+const HANDSHAKE_TIMEOUT_MS = 3_000;
+const FAST_RETRY_DELAYS_MS = [1_500, 3_000, 6_000];
+const WAKE_COOLDOWN_MS = 3_000;
+const PENDING_TASKS_KEY = "pendingTasks";
+const AUTO_PAIR_ATTEMPTED_KEY = "hasAttemptedAutoPair";
+
+function parseJson(raw: unknown): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(String(raw ?? ""));
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+function isLoopbackUrl(url: string): boolean {
+  try {
+    const { hostname } = new URL(url);
+    return hostname === "127.0.0.1" || hostname === "localhost" || hostname === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
+function toLoopbackCandidates(primaryUrl: string, shouldAutoSelect: boolean): string[] {
+  try {
+    const parsed = new URL(primaryUrl);
+    if (parsed.protocol !== "ws:" || (parsed.hostname !== "127.0.0.1" && parsed.hostname !== "localhost")) {
+      return [];
+    }
+    if (!shouldAutoSelect) {
+      return [primaryUrl];
+    }
+    const primaryPort = Number(parsed.port);
+    const suffix = `${parsed.pathname === "/" && !primaryUrl.endsWith("/") ? "" : parsed.pathname}${parsed.search}`;
+    return [
+      primaryUrl,
+      ...CANDIDATE_PORTS
+        .filter((port) => port !== primaryPort)
+        .map((port) => `${parsed.protocol}//${parsed.hostname}:${port}${suffix}`),
+    ];
+  } catch {
+    return [];
+  }
+}
+
+// Probe loopback ports via no-cors HTTP before opening WebSocket so offline
+// retries never trigger Chromium's per-process WebSocket throttler.
+function probeLoopbackUrl(urls: string[], signal: AbortSignal): Promise<string | null> {
+  return new Promise((resolve) => {
+    const controller = new AbortController();
+    const [primary, ...fallbacks] = urls;
+    let remaining = urls.length;
+    let headStartTimer = 0;
+
+    function done(found: string | null): void {
+      if (remaining < 0) {
+        return;
+      }
+      remaining = -1;
+      self.clearTimeout(headStartTimer);
+      self.clearTimeout(timeoutId);
+      signal.removeEventListener("abort", onCancel);
+      controller.abort();
+      resolve(found);
+    }
+
+    const onCancel = () => done(null);
+
+    function startFallbacks(): void {
+      self.clearTimeout(headStartTimer);
+      for (const url of fallbacks.splice(0)) {
+        probeOne(url);
+      }
+    }
+
+    function probeOne(url: string, isPrimary = false): void {
+      void fetch(url.replace(/^ws:/i, "http:"), { mode: "no-cors", cache: "no-store", signal: controller.signal }).then(
+        () => done(url),
+        () => {
+          if (isPrimary) {
+            startFallbacks();
+          }
+          if (--remaining === 0) {
+            done(null);
+          }
+        },
+      );
+    }
+
+    const timeoutId = self.setTimeout(onCancel, PROBE_TIMEOUT_MS);
+    signal.addEventListener("abort", onCancel, { once: true });
+    if (fallbacks.length > 0) {
+      headStartTimer = self.setTimeout(startFallbacks, HAPPY_EYEBALLS_DELAY_MS);
+    }
+    probeOne(primary, true);
+  });
 }
 
 export function createDesktopBridge(options: DesktopBridgeOptions = {}) {
-  let desktopSocket: WebSocket | null = null;
-  let reconnectTimer: number | null = null;
-  let installType = "";
+  let phase: Phase = { kind: "idle" };
+  let connectionMessage = "";
 
-  let connectionState: DesktopConnectionState = "missing_token";
-  let connectionMessage = MISSING_PAIRING_MESSAGE;
-  let desktopVersion = "";
   let pairToken = "";
   let serverUrl = DEFAULT_SERVER_URL;
   let shouldAutoSelectPort = true;
-  let taskSnapshot: TaskSummary[] = [];
+  let hasAttemptedAutoPair = false;
+  let installType = "normal";
 
-  const pendingRequests = new Map<string, PendingRequest>();
-  let shouldRetryPairing = true;
-  let cancelProbe: (() => void) | null = null;
+  let reconnectTimer: number | null = null;
+  let retryAttempt = 0;
+  let lastWakeAt = -WAKE_COOLDOWN_MS;
 
-  // Runtime fact about the extension (read once from chrome.management.getSelf in setupBackground).
-  // Owned by the bridge instance, not the module, since only connect() consumes it.
-  function setInstallType(type: string) {
-    installType = type;
+  let taskQueue: CreateTaskRequest[] = [];
+  const openWhenDoneIds = new Set<string>();
+  const pendingDraftedTaskIds = new Set<string>();
+
+  function activeSession(): ConnectedSession | null {
+    return phase.kind === "connected" && phase.socket.readyState === WebSocket.OPEN ? phase : null;
   }
 
-  function buildRequestId(): string {
-    return crypto.randomUUID();
-  }
-
-  function setConnectionState(state: DesktopConnectionState, message: string) {
-    connectionState = state;
-    connectionMessage = message;
-  }
-
-  function rejectPendingRequests(message: string) {
-    for (const [requestId, pending] of pendingRequests.entries()) {
-      clearTimeout(pending.timeoutId);
-      pending.reject(new Error(message));
-      pendingRequests.delete(requestId);
+  function connectionState(): DesktopConnectionState {
+    if (phase.kind === "connected") {
+      return "connected";
     }
+    if (phase.kind === "dialing") {
+      return phase.isAuthenticating ? "authenticating" : "connecting";
+    }
+    if (!pairToken) {
+      return "missing_token";
+    }
+    return phase.block === "unauthorized" ? "unauthorized" : "disconnected";
   }
 
-  function isReady(): boolean {
-    return connectionState === "connected" && desktopSocket?.readyState === WebSocket.OPEN;
+  function buildSnapshot(): DesktopBridgeSnapshot {
+    const tasks = phase.kind === "connected"
+      ? phase.tasks.map((task) => ({ ...task, shouldOpenWhenDone: openWhenDoneIds.has(task.taskId) }))
+      : [];
+    return {
+      connectionState: connectionState(),
+      connectionMessage,
+      desktopVersion: phase.kind === "connected" ? phase.version : "",
+      token: pairToken,
+      serverUrl,
+      tasks,
+      pendingTaskCount: taskQueue.length,
+    };
   }
 
-  function clearReconnectTimer() {
+  function emitState(): void {
+    options.onStateChanged?.(buildSnapshot());
+  }
+
+  function canQueueReconnect(): boolean {
+    const isBlocked = phase.kind === "idle" && phase.block !== undefined;
+    return taskQueue.length > 0 && !isBlocked && Boolean(pairToken || !hasAttemptedAutoPair);
+  }
+
+  function cancelReconnect(shouldClearAlarm = true): void {
     if (reconnectTimer !== null) {
-      clearTimeout(reconnectTimer);
+      self.clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
+    if (shouldClearAlarm) {
+      chrome.alarms?.clear(RECONNECT_ALARM);
+    }
   }
 
-  function scheduleReconnect() {
-    if (!pairToken || reconnectTimer !== null) {
+  function toIdle(message?: string, block?: IdleBlock): void {
+    const prev = phase;
+    phase = { kind: "idle", block };
+    if (message !== undefined) {
+      connectionMessage = message;
+    }
+    if (prev.kind === "dialing") {
+      prev.close();
+    } else if (prev.kind === "connected") {
+      const closedText = chrome.i18n.getMessage("connectionClosed");
+      for (const settle of prev.pendingRequests.values()) {
+        settle({ ok: false, message: closedText });
+      }
+      prev.socket.close();
+    }
+    if (message !== undefined) {
+      emitState();
+    }
+  }
+
+  function scheduleReconnect(shouldRetryOnce = false): void {
+    if (activeSession()) {
       return;
     }
-    reconnectTimer = self.setTimeout(() => {
-      reconnectTimer = null;
-      void connect(false, false);
-    }, 2500);
+    if (canQueueReconnect()) {
+      chrome.alarms?.create(RECONNECT_ALARM, { periodInMinutes: 1 });
+    } else {
+      chrome.alarms?.clear(RECONNECT_ALARM);
+      if (!shouldRetryOnce) {
+        cancelReconnect(false);
+        return;
+      }
+    }
+    if (reconnectTimer === null && retryAttempt < FAST_RETRY_DELAYS_MS.length) {
+      const delayMs = FAST_RETRY_DELAYS_MS[retryAttempt++];
+      reconnectTimer = self.setTimeout(() => {
+        reconnectTimer = null;
+        void dialSession();
+      }, delayMs);
+    }
   }
 
-  /** Settles exactly once; an answered socket is handed back open. A newer probe aborts this one. */
-  function probeCandidates(shouldProbeFallbacks: boolean, handlers: ProbeHandlers): Promise<ProbeResult> {
-    clearReconnectTimer();
-    cancelProbe?.();
+  function requestWake(): void {
+    const now = Date.now();
+    if (
+      phase.kind === "idle"
+      && canQueueReconnect()
+      && isLoopbackUrl(serverUrl)
+      && now - lastWakeAt >= WAKE_COOLDOWN_MS
+      && options.onWakeRequested?.()
+    ) {
+      lastWakeAt = now;
+    }
+  }
 
-    const fallbackUrls = shouldProbeFallbacks ? toFallbackUrls(serverUrl, shouldAutoSelectPort) : [];
-    const activeSockets = new Set<WebSocket>();
-    let hasStartedFallbacks = false;
-    let headStartTimer: number | null = null;
-    let timeoutId = 0;
-    let hasFailedError = false;
-    let hasReachedDesktop = false;
-    let isSettled = false;
-    let resolve!: (result: ProbeResult) => void;
-    const settled = new Promise<ProbeResult>((onSettled) => {
-      resolve = onSettled;
+  function requestOverSocket(session: ConnectedSession | null, payload: DesktopRequest): Promise<SocketResult> {
+    if (!session || activeSession() !== session) {
+      return Promise.resolve({ ok: false, message: chrome.i18n.getMessage("disconnected") });
+    }
+    const requestId = payload.requestId ?? crypto.randomUUID();
+    const timeoutMs = payload.type === "create_task" && payload.source === "page_media"
+      ? PAGE_MEDIA_REQUEST_TIMEOUT_MS
+      : DEFAULT_REQUEST_TIMEOUT_MS;
+
+    return new Promise<SocketResult>((resolve) => {
+      function settle(result: SocketResult): void {
+        self.clearTimeout(timeoutId);
+        session!.pendingRequests.delete(requestId);
+        resolve(result);
+      }
+      const timeoutId = self.setTimeout(() => {
+        settle({ ok: false, message: chrome.i18n.getMessage("errorResponseTimeout") });
+      }, timeoutMs);
+
+      session.pendingRequests.set(requestId, settle);
+      session.socket.send(JSON.stringify({ ...payload, requestId }));
     });
+  }
 
-    const clearHeadStart = () => {
-      if (headStartTimer !== null) {
-        self.clearTimeout(headStartTimer);
-        headStartTimer = null;
-      }
-    };
+  async function flushQueue(session: ConnectedSession): Promise<void> {
+    if (session.isFlushing) {
+      return;
+    }
+    session.isFlushing = true;
+    let hasCreated = false;
+    let hasDrafted = false;
 
-    const startFallbacks = () => {
-      if (hasStartedFallbacks || isSettled || fallbackUrls.length === 0) {
+    while (taskQueue.length > 0 && activeSession() === session) {
+      const result = await requestOverSocket(session, taskQueue[0]);
+      if (!result.ok && activeSession() !== session) {
+        session.isFlushing = false;
+        scheduleReconnect();
         return;
       }
-      hasStartedFallbacks = true;
-      clearHeadStart();
-      for (const url of fallbackUrls) {
-        openSocket(url, false);
+      if (result.ok) {
+        hasCreated ||= !result.isDrafted;
+        hasDrafted ||= Boolean(result.isDrafted);
       }
-    };
+      taskQueue.shift();
+      void saveSessionState({ [PENDING_TASKS_KEY]: [...taskQueue] });
+      emitState();
+    }
 
-    const finish = (result: ProbeResult) => {
-      if (isSettled) {
-        return;
-      }
-      isSettled = true;
-      if (cancelProbe === abort) {
-        cancelProbe = null;
-      }
-      clearHeadStart();
-      self.clearTimeout(timeoutId);
-      const winner = result.kind === "answered" ? result.socket : null;
-      for (const socket of activeSockets) {
-        if (socket !== winner) {
-          socket.close();
+    session.isFlushing = false;
+    if (taskQueue.length === 0) {
+      chrome.alarms?.clear(RECONNECT_ALARM);
+    }
+    if (hasCreated && !hasDrafted) {
+      options.onPopupRequested?.();
+    }
+  }
+
+  function onSessionMessage(session: ConnectedSession, msg: Record<string, unknown>): void {
+    if (msg.type === "reload") {
+      chrome.runtime.reload();
+      return;
+    }
+    if (msg.type === "task_snapshot" && Array.isArray(msg.tasks)) {
+      session.tasks = msg.tasks as TaskSummary[];
+      let hasConfirmedDraft = false;
+      for (const task of session.tasks) {
+        if (pendingDraftedTaskIds.delete(task.taskId)) {
+          hasConfirmedDraft = true;
+        }
+        if (task.status === "completed" && openWhenDoneIds.delete(task.taskId)) {
+          void requestOverSocket(session, { type: "task_action", taskId: task.taskId, action: "open_file" });
         }
       }
-      activeSockets.clear();
-      resolve(result);
+      emitState();
+      if (hasConfirmedDraft) {
+        options.onPopupRequested?.();
+      }
+      return;
+    }
+    if (msg.type === "task_action_result" || msg.type === "create_task_result") {
+      const settle = session.pendingRequests.get(String(msg.requestId ?? ""));
+      if (!settle) {
+        return;
+      }
+      const isDrafted = msg.type === "create_task_result" && msg.status === "drafted";
+      const taskId = msg.taskId ? String(msg.taskId) : undefined;
+      if (isDrafted && taskId) {
+        pendingDraftedTaskIds.add(taskId);
+      }
+      settle({
+        ok: msg.type === "task_action_result" ? Boolean(msg.ok) : msg.status === "created" || isDrafted,
+        isDrafted,
+        taskId,
+        message: msg.message ? String(msg.message) : undefined,
+      });
+    }
+  }
+
+  function startDial(mode: "hello" | "pair", wasUnauthorized = false): Promise<CommandResult> {
+    const primaryUrl = serverUrl;
+    const remainingUrls = toLoopbackCandidates(primaryUrl, shouldAutoSelectPort);
+    const probeController = new AbortController();
+    let activeSocket: WebSocket | null = null;
+    let hasReachedDesktop = false;
+    let hasSocketError = false;
+    let timeoutId = 0;
+    let resolveDone!: (result: CommandResult) => void;
+
+    const done = new Promise<CommandResult>((resolve) => {
+      resolveDone = resolve;
+    });
+
+    const dial: DialingPhase = {
+      kind: "dialing",
+      mode,
+      isAuthenticating: false,
+      done,
+      close() {
+        self.clearTimeout(timeoutId);
+        probeController.abort();
+        const socket = activeSocket;
+        activeSocket = null;
+        socket?.close();
+        resolveDone({ ok: false, message: connectionMessage });
+      },
     };
 
-    const lose = (reason: "closed" | "timeout" | "aborted") => {
-      finish({ kind: "lost", reason, hasReachedDesktop, hasFailedError });
-    };
+    function armTimeout(ms: number): void {
+      self.clearTimeout(timeoutId);
+      timeoutId = self.setTimeout(() => lose("timeout"), ms);
+    }
 
-    const abort = () => lose("aborted");
+    function lose(reason: "closed" | "timeout"): void {
+      if (mode === "pair") {
+        let key = "errorPairingDisconnected";
+        if (reason === "timeout" && hasReachedDesktop && !dial.isAuthenticating) {
+          key = "errorPairingTimeout";
+        } else if (!hasReachedDesktop && (hasSocketError || reason === "timeout")) {
+          key = "errorConnectionFailed";
+        }
+        toIdle(chrome.i18n.getMessage(key), wasUnauthorized ? "unauthorized" : undefined);
+        return;
+      }
+      toIdle(chrome.i18n.getMessage(hasSocketError || reason === "timeout" ? "errorConnectionFailed" : "disconnected"));
+      scheduleReconnect();
+    }
 
-    const openSocket = (url: string, isPrimary: boolean) => {
-      const socket = new WebSocket(url);
-      activeSockets.add(socket);
+    function sendHello(socket: WebSocket): void {
+      dial.isAuthenticating = true;
+      connectionMessage = chrome.i18n.getMessage("authenticating");
+      emitState();
+      armTimeout(HANDSHAKE_TIMEOUT_MS);
+      socket.send(JSON.stringify({
+        type: "hello",
+        protocolVersion: PROTOCOL_VERSION,
+        token: pairToken,
+        extensionVersion: chrome.runtime.getManifest().version,
+        clientKind: "browser_extension",
+        installType,
+      }));
+    }
+
+    function onHandshakeMessage(socket: WebSocket, url: string, msg: Record<string, unknown>): void {
+      if (mode === "pair" && !dial.isAuthenticating) {
+        if (msg.type !== "pair_result") {
+          return;
+        }
+        if (url !== serverUrl) {
+          serverUrl = url;
+          void saveLocalState({ [SERVER_URL_KEY]: serverUrl });
+        }
+        const nextToken = String(msg.token ?? "").trim();
+        if (!msg.ok || !nextToken) {
+          const text = msg.ok
+            ? chrome.i18n.getMessage("errorNoTokenReturned")
+            : String(msg.message || chrome.i18n.getMessage("errorPairingRejected"));
+          toIdle(text, wasUnauthorized ? "unauthorized" : undefined);
+          return;
+        }
+        pairToken = nextToken;
+        wasUnauthorized = false;
+        void saveLocalState({ [PAIR_TOKEN_KEY]: nextToken });
+        sendHello(socket);
+        return;
+      }
+
+      if (msg.type !== "hello_ack" && msg.type !== "error") {
+        return;
+      }
+      if (url !== serverUrl) {
+        serverUrl = url;
+        void saveLocalState({ [SERVER_URL_KEY]: serverUrl });
+      }
+      if (msg.type === "error") {
+        cancelReconnect();
+        const block: IdleBlock = msg.code === "unauthorized" ? "unauthorized" : "rejected";
+        toIdle(String(msg.message ?? chrome.i18n.getMessage("errorInvalidPairToken")), block);
+        return;
+      }
+
+      const session: ConnectedSession = {
+        kind: "connected",
+        socket,
+        version: String(msg.appVersion ?? ""),
+        tasks: [],
+        pendingRequests: new Map(),
+        isFlushing: false,
+      };
+      phase = session;
+      activeSocket = null;
+      self.clearTimeout(timeoutId);
+      cancelReconnect(taskQueue.length === 0);
+      retryAttempt = 0;
+      connectionMessage = chrome.i18n.getMessage("connected");
+      emitState();
+      socket.send(JSON.stringify({ type: "subscribe_tasks" }));
+      void flushQueue(session);
+      resolveDone({ ok: true, message: connectionMessage });
+    }
+
+    function openSocket(url: string): void {
+      armTimeout(CONNECT_TIMEOUT_MS);
+      let socket: WebSocket;
+      try {
+        socket = new WebSocket(url);
+      } catch {
+        hasSocketError = true;
+        lose("closed");
+        return;
+      }
+      activeSocket = socket;
 
       socket.addEventListener("open", () => {
-        if (isSettled || !activeSockets.has(socket)) {
+        if (activeSocket !== socket) {
           return;
         }
         hasReachedDesktop = true;
-        if (isPrimary && handlers.shouldHoldFallbacksOnPrimaryOpen) {
-          clearHeadStart();
+        if (mode === "pair") {
+          armTimeout(PAIRING_TIMEOUT_MS);
+          hasAttemptedAutoPair = true;
+          void chrome.storage.session?.set({ [AUTO_PAIR_ATTEMPTED_KEY]: true });
+          socket.send(JSON.stringify({
+            type: "pair_request",
+            requestId: crypto.randomUUID(),
+            protocolVersion: PROTOCOL_VERSION,
+            extensionVersion: chrome.runtime.getManifest().version,
+            clientKind: "browser_extension",
+          }));
+          return;
         }
-        handlers.onOpen(socket);
+        sendHello(socket);
       });
 
-      socket.addEventListener("message", (event) => {
-        let message: Record<string, any>;
-        try {
-          message = JSON.parse(String(event.data ?? "")) as Record<string, any>;
-        } catch {
+      socket.addEventListener("message", (event: MessageEvent) => {
+        const msg = parseJson(event.data);
+        if (!msg) {
           return;
         }
-        if (isSettled || !activeSockets.has(socket)) {
-          if (desktopSocket === socket) {
-            onDesktopMessage(message);
-          }
-          return;
-        }
-        if (handlers.isAnswer(message)) {
-          finish({ kind: "answered", socket, message, url });
+        if (phase.kind === "connected" && phase.socket === socket) {
+          onSessionMessage(phase, msg);
+        } else if (activeSocket === socket) {
+          onHandshakeMessage(socket, url, msg);
         }
       });
 
       socket.addEventListener("close", () => {
-        if (desktopSocket === socket) {
-          desktopSocket = null;
-          rejectPendingRequests(chrome.i18n.getMessage("connectionClosed"));
-          taskSnapshot = [];
-          options.onTaskSnapshotChanged?.([]);
-          if (connectionState !== "unauthorized" && connectionState !== "missing_token") {
-            desktopVersion = "";
-            setConnectionState("disconnected", chrome.i18n.getMessage("disconnected"));
-            scheduleReconnect();
+        if (phase.kind === "connected" && phase.socket === socket) {
+          toIdle(chrome.i18n.getMessage("disconnected"));
+          retryAttempt = 0;
+          scheduleReconnect(true);
+          return;
+        }
+        if (activeSocket === socket) {
+          activeSocket = null;
+          if (!hasReachedDesktop && remainingUrls.length > 0) {
+            probeNext();
+            return;
           }
-          return;
-        }
-        if (isSettled || !activeSockets.delete(socket)) {
-          return;
-        }
-        if (isPrimary) {
-          startFallbacks();
-        }
-        if (activeSockets.size === 0) {
           lose("closed");
         }
       });
 
       socket.addEventListener("error", () => {
-        if (desktopSocket === socket) {
-          if (connectionState !== "unauthorized") {
-            desktopVersion = "";
-            setConnectionState("disconnected", chrome.i18n.getMessage("errorConnectionFailed"));
-          }
-          return;
-        }
-        if (isSettled || !activeSockets.has(socket)) {
-          return;
-        }
-        hasFailedError = true;
-        if (isPrimary) {
-          startFallbacks();
+        if (activeSocket === socket) {
+          hasSocketError = true;
         }
       });
-    };
-
-    cancelProbe = abort;
-    if (handlers.timeoutMs) {
-      timeoutId = self.setTimeout(() => lose("timeout"), handlers.timeoutMs);
-    }
-    if (fallbackUrls.length > 0) {
-      headStartTimer = self.setTimeout(startFallbacks, HAPPY_EYEBALLS_DELAY_MS);
-    }
-    openSocket(serverUrl, true);
-    return settled;
-  }
-
-  function onDesktopMessage(message: Record<string, any>) {
-
-    if (message.type === "hello_ack") {
-      desktopVersion = String(message.appVersion ?? "");
-      setConnectionState("connected", chrome.i18n.getMessage("connected"));
-      desktopSocket?.send(JSON.stringify({ type: "subscribe_tasks" }));
-      options.onConnected?.();
-      return;
     }
 
-    if (message.type === "reload") {
-      chrome.runtime.reload();
-      return;
-    }
-
-    if (message.type === "task_snapshot" && Array.isArray(message.tasks)) {
-      taskSnapshot = message.tasks as TaskSummary[];
-      options.onTaskSnapshotChanged?.(taskSnapshot);
-      return;
-    }
-
-    if (message.type === "task_action_result") {
-      const requestId = String(message.requestId ?? "");
-      const pending = pendingRequests.get(requestId);
-      if (!pending) {
-        return;
-      }
-      clearTimeout(pending.timeoutId);
-      pendingRequests.delete(requestId);
-      pending.resolve(message);
-      return;
-    }
-
-    if (message.type === "create_task_result") {
-      const requestId = String(message.requestId ?? "");
-      const pending = pendingRequests.get(requestId);
-      if (!pending) {
-        return;
-      }
-      clearTimeout(pending.timeoutId);
-      pendingRequests.delete(requestId);
-
-      const ok = message.status === "created" || message.status === "drafted";
-      pending.resolve({
-        ok,
-        isDrafted: message.status === "drafted",
-        taskId: String(message.taskId ?? ""),
-        message: String(message.message ?? ""),
+    function probeNext(): void {
+      self.clearTimeout(timeoutId);
+      void probeLoopbackUrl(remainingUrls, probeController.signal).then((targetUrl) => {
+        if (phase !== dial) {
+          return;
+        }
+        if (!targetUrl) {
+          hasSocketError = true;
+          lose("closed");
+          return;
+        }
+        remainingUrls.splice(remainingUrls.indexOf(targetUrl), 1);
+        openSocket(targetUrl);
       });
-      return;
     }
 
-    if (message.type === "error" && connectionState === "authenticating") {
-      const text = String(message.message ?? chrome.i18n.getMessage("errorInvalidPairToken"));
-      desktopVersion = "";
-      taskSnapshot = [];
-      setConnectionState("unauthorized", text);
-      rejectPendingRequests(text);
-      desktopSocket?.close();
-      desktopSocket = null;
+    cancelReconnect(mode === "pair" && taskQueue.length === 0);
+    phase = dial;
+    connectionMessage = chrome.i18n.getMessage(mode === "pair" ? "pairing" : "connecting");
+    emitState();
+
+    if (remainingUrls.length > 0) {
+      probeNext();
+    } else {
+      openSocket(primaryUrl);
     }
+    return done;
   }
 
-  function saveServerUrl(url: string) {
-    if (url !== serverUrl) {
-      serverUrl = url;
-      void saveLocalState({ [SERVER_URL_KEY]: serverUrl });
-    }
-  }
-
-  async function connect(isForced = false, shouldProbeFallbacks = true): Promise<void> {
-    if (
-      (
-        (desktopSocket && desktopSocket.readyState === WebSocket.OPEN)
-        || cancelProbe !== null
-        || connectionState === "unauthorized"
-      )
-      && !isForced
-    ) {
+  async function dialSession(): Promise<void> {
+    if (activeSession()) {
       return;
     }
-
+    if (phase.kind === "dialing") {
+      await phase.done;
+      return;
+    }
+    if (phase.kind === "connected") {
+      toIdle();
+    } else if (phase.block !== undefined) {
+      return;
+    }
     if (!pairToken) {
-      if (shouldRetryPairing) {
-        void requestPairing(shouldProbeFallbacks);
+      if (!hasAttemptedAutoPair) {
+        const result = await startDial("pair");
+        if (!result.ok && taskQueue.length > 0) {
+          scheduleReconnect();
+        }
         return;
       }
-      cancelProbe?.();
-      desktopVersion = "";
-      taskSnapshot = [];
-      setConnectionState("missing_token", MISSING_PAIRING_MESSAGE);
+      if (!connectionMessage) {
+        connectionMessage = chrome.i18n.getMessage("pendingPairing");
+        emitState();
+      }
       return;
     }
+    await startDial("hello");
+  }
 
-    if (desktopSocket) {
-      desktopSocket.close();
-      desktopSocket = null;
+  async function open(): Promise<void> {
+    retryAttempt = 0;
+    await dialSession();
+    requestWake();
+  }
+
+  function onAlarm(alarm: chrome.alarms.Alarm): void {
+    if (alarm.name === RECONNECT_ALARM) {
+      if (canQueueReconnect()) {
+        void dialSession();
+      } else {
+        cancelReconnect();
+      }
+    }
+  }
+
+  function toggleOpenWhenDone(taskId: string): void {
+    if (taskId) {
+      if (!openWhenDoneIds.delete(taskId)) {
+        openWhenDoneIds.add(taskId);
+      }
+      emitState();
+    }
+  }
+
+  function requestPair(): Promise<CommandResult> {
+    if (phase.kind === "dialing" && phase.mode === "pair") {
+      return phase.done;
+    }
+    const wasUnauthorized = phase.kind === "idle" && phase.block === "unauthorized";
+    toIdle();
+    return startDial("pair", wasUnauthorized);
+  }
+
+  async function request(payload: DesktopRequest): Promise<CommandResult> {
+    if (payload.type !== "create_task") {
+      return requestOverSocket(activeSession(), payload);
     }
 
-    setConnectionState("connecting", chrome.i18n.getMessage("connecting"));
+    if (!activeSession() && (taskQueue.length === 0 || (reconnectTimer === null && canQueueReconnect()))) {
+      await dialSession();
+    }
 
-    const result = await probeCandidates(shouldProbeFallbacks, {
-      onOpen: (socket) => {
-        if (connectionState === "connecting") {
-          setConnectionState("authenticating", chrome.i18n.getMessage("authenticating"));
+    const session = activeSession();
+    if (session && taskQueue.length === 0 && !session.isFlushing) {
+      const { isDrafted, ...result } = await requestOverSocket(session, payload);
+      if (result.ok || activeSession() === session) {
+        if (result.ok && !isDrafted) {
+          options.onPopupRequested?.();
         }
-        socket.send(
-          JSON.stringify({
-            type: "hello",
-            protocolVersion: PROTOCOL_VERSION,
-            token: pairToken,
-            extensionVersion: chrome.runtime.getManifest().version,
-            clientKind: "browser_extension",
-            installType,
-          }),
-        );
-      },
-      isAnswer: (message) => message.type === "hello_ack" || message.type === "error",
-    });
+        return result;
+      }
+    }
 
-    if (result.kind === "answered") {
-      desktopSocket = result.socket;
-      saveServerUrl(result.url);
-      onDesktopMessage(result.message);
+    taskQueue.push(payload);
+    void saveSessionState({ [PENDING_TASKS_KEY]: [...taskQueue] });
+    emitState();
+    const current = activeSession();
+    if (current) {
+      void flushQueue(current);
+      return { ok: true };
+    }
+    retryAttempt = 0;
+    scheduleReconnect();
+    requestWake();
+    options.onPopupRequested?.();
+    return { ok: true, message: chrome.i18n.getMessage("taskQueued") };
+  }
+
+  async function refresh(): Promise<CommandResult> {
+    toIdle();
+    cancelReconnect(!canQueueReconnect());
+    retryAttempt = 0;
+    await dialSession();
+    return { ok: true, message: connectionMessage };
+  }
+
+  async function setToken(token: string): Promise<CommandResult> {
+    pairToken = String(token ?? "").trim();
+    void saveLocalState({ [PAIR_TOKEN_KEY]: pairToken });
+    if (!pairToken) {
+      hasAttemptedAutoPair = true;
+      void chrome.storage.session?.set({ [AUTO_PAIR_ATTEMPTED_KEY]: true });
+      connectionMessage = "";
+    }
+    await refresh();
+    return { ok: true, message: activeSession() ? chrome.i18n.getMessage("pairingTokenSaved") : connectionMessage };
+  }
+
+  async function setServerUrl(nextUrl: string): Promise<CommandResult> {
+    serverUrl = String(nextUrl ?? DEFAULT_SERVER_URL).trim() || DEFAULT_SERVER_URL;
+    void saveLocalState({ [SERVER_URL_KEY]: serverUrl });
+    await refresh();
+    return { ok: true, message: activeSession() ? chrome.i18n.getMessage("serverUrlSaved") : connectionMessage };
+  }
+
+  function setAutoSelectPort(shouldAutoSelect: boolean): void {
+    if (shouldAutoSelectPort === shouldAutoSelect) {
       return;
     }
-    if (result.reason !== "aborted" && connectionState !== "unauthorized" && connectionState !== "missing_token") {
-      desktopVersion = "";
-      setConnectionState(
-        "disconnected",
-        chrome.i18n.getMessage(result.hasFailedError ? "errorConnectionFailed" : "disconnected"),
-      );
+    shouldAutoSelectPort = shouldAutoSelect;
+    const shouldRefresh = shouldAutoSelect ? !activeSession() : phase.kind === "dialing";
+    if (shouldRefresh) {
+      void refresh();
     }
   }
 
-  async function requestPairing(shouldProbeFallbacks = true): Promise<void> {
-    setConnectionState("connecting", chrome.i18n.getMessage("pairing"));
+  async function load(): Promise<void> {
+    const [selfInfo, localState, sessionState, pairFlag] = await Promise.all([
+      chrome.management?.getSelf?.().catch(() => null),
+      loadLocalState({
+        [PAIR_TOKEN_KEY]: "",
+        [SERVER_URL_KEY]: DEFAULT_SERVER_URL,
+        [SHOULD_AUTO_SELECT_PORT_KEY]: true,
+      }),
+      loadSessionState<{ [PENDING_TASKS_KEY]: unknown }>({ [PENDING_TASKS_KEY]: [] }),
+      chrome.storage.session?.get({ [AUTO_PAIR_ATTEMPTED_KEY]: false }) ?? { [AUTO_PAIR_ATTEMPTED_KEY]: false },
+    ]);
 
-    const result = await probeCandidates(shouldProbeFallbacks, {
-      onOpen: (socket) => {
-        socket.send(
-          JSON.stringify({
-            type: "pair_request",
-            requestId: buildRequestId(),
-            protocolVersion: PROTOCOL_VERSION,
-            extensionVersion: chrome.runtime.getManifest().version,
-            clientKind: "browser_extension",
-          }),
-        );
-      },
-      isAnswer: (message) => message.type === "pair_result",
-      shouldHoldFallbacksOnPrimaryOpen: true,
-      timeoutMs: PAIRING_TIMEOUT_MS,
-    });
-
-    // An aborted pairing was superseded; the newer probe owns the connection state.
-    if (result.kind === "lost" && result.reason === "aborted") {
-      return;
-    }
-    if (result.kind === "lost") {
-      shouldRetryPairing = !result.hasReachedDesktop;
-      const messageKey = result.reason === "timeout"
-        ? "errorPairingTimeout"
-        : result.hasFailedError && !result.hasReachedDesktop
-          ? "errorConnectionFailed"
-          : "errorPairingDisconnected";
-      setConnectionState(pairToken ? "disconnected" : "missing_token", chrome.i18n.getMessage(messageKey));
-      return;
-    }
-
-    result.socket.close();
-    saveServerUrl(result.url);
-    shouldRetryPairing = false;
-    const response = result.message as PairingResponse;
-    const token = String(response.token ?? "").trim();
-    if (response.ok && token) {
-      await setToken(token);
-      return;
-    }
-    setConnectionState(
-      pairToken ? "disconnected" : "missing_token",
-      response.ok
-        ? chrome.i18n.getMessage("errorNoTokenReturned")
-        : response.message || chrome.i18n.getMessage("errorPairingRejected"),
-    );
-  }
-
-  async function sendRequest<T extends CommandResult>(
-    payload: Record<string, unknown>,
-    timeoutMs?: number,
-  ): Promise<T> {
-    if (!isReady() || !desktopSocket) {
-      throw new Error(chrome.i18n.getMessage("disconnected"));
-    }
-
-    const requestId = String(payload.requestId ?? buildRequestId());
-    const message = { ...payload, requestId };
-    const effectiveTimeout = timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
-
-    return new Promise<T>((resolve, reject) => {
-      const timeoutId = self.setTimeout(() => {
-        pendingRequests.delete(requestId);
-        reject(new Error(chrome.i18n.getMessage("errorResponseTimeout")));
-      }, effectiveTimeout);
-
-      pendingRequests.set(requestId, {
-        resolve: (value) => resolve(value as T),
-        reject,
-        timeoutId,
-      });
-
-      desktopSocket?.send(JSON.stringify(message));
-    });
-  }
-
-  async function loadPersistentState() {
-    const localState = await loadLocalState<{
-      [PAIR_TOKEN_KEY]: string;
-      [SERVER_URL_KEY]: string;
-      [SHOULD_AUTO_SELECT_PORT_KEY]: boolean;
-    }>({
-      [PAIR_TOKEN_KEY]: "",
-      [SERVER_URL_KEY]: DEFAULT_SERVER_URL,
-      [SHOULD_AUTO_SELECT_PORT_KEY]: true,
-    });
+    installType = selfInfo?.installType ?? "normal";
+    const rawPending = sessionState[PENDING_TASKS_KEY];
+    taskQueue = Array.isArray(rawPending) ? (rawPending as CreateTaskRequest[]) : [];
+    hasAttemptedAutoPair = Boolean(pairFlag[AUTO_PAIR_ATTEMPTED_KEY]);
 
     pairToken = String(localState[PAIR_TOKEN_KEY] ?? "").trim();
     serverUrl = String(localState[SERVER_URL_KEY] ?? DEFAULT_SERVER_URL).trim() || DEFAULT_SERVER_URL;
     shouldAutoSelectPort = Boolean(localState[SHOULD_AUTO_SELECT_PORT_KEY] ?? true);
-  }
 
-  async function setToken(token: string) {
-    pairToken = String(token ?? "").trim();
-    await saveLocalState({ [PAIR_TOKEN_KEY]: pairToken });
-    if (pairToken) {
-      await connect(true);
-      return;
+    connectionMessage = chrome.i18n.getMessage(pairToken ? "disconnected" : "pendingPairing");
+    emitState();
+    if (canQueueReconnect()) {
+      chrome.alarms?.create(RECONNECT_ALARM, { periodInMinutes: 1 });
     }
-
-    desktopVersion = "";
-    taskSnapshot = [];
-    if (desktopSocket) {
-      desktopSocket.close();
-      desktopSocket = null;
-    }
-    setConnectionState("missing_token", MISSING_PAIRING_MESSAGE);
-  }
-
-  async function setServerUrl(nextServerUrl: string) {
-    serverUrl = String(nextServerUrl ?? DEFAULT_SERVER_URL).trim() || DEFAULT_SERVER_URL;
-    await saveLocalState({ [SERVER_URL_KEY]: serverUrl });
-    await connect(true);
-  }
-
-  function onLocalStorageChanged(changes: { [key: string]: chrome.storage.StorageChange }) {
-    if (changes[PAIR_TOKEN_KEY]) {
-      pairToken = String(changes[PAIR_TOKEN_KEY].newValue ?? "").trim();
-    }
-    if (changes[SERVER_URL_KEY]) {
-      serverUrl = String(changes[SERVER_URL_KEY].newValue ?? DEFAULT_SERVER_URL).trim() || DEFAULT_SERVER_URL;
-    }
-    if (changes[SHOULD_AUTO_SELECT_PORT_KEY]) {
-      shouldAutoSelectPort = Boolean(changes[SHOULD_AUTO_SELECT_PORT_KEY].newValue ?? true);
-      if (shouldAutoSelectPort && connectionState !== "connected") {
-        void connect(true);
-      }
-    }
-  }
-
-  function buildSnapshot(): DesktopBridgeSnapshot {
-    return {
-      connectionState,
-      connectionMessage,
-      desktopVersion,
-      token: pairToken,
-      serverUrl,
-      tasks: taskSnapshot,
-    };
-  }
-
-  function setupReconnectAlarm() {
-    chrome.alarms.create(RECONNECT_ALARM, { periodInMinutes: 1 });
-  }
-
-  function onReconnectAlarm(alarm: chrome.alarms.Alarm) {
-    if (alarm.name !== RECONNECT_ALARM) {
-      return;
-    }
-    void connect(false, false);
   }
 
   return {
     buildSnapshot,
-    connect,
-    setupReconnectAlarm,
-    onReconnectAlarm,
-    isReady,
-    loadPersistentState,
-    requestPairing,
-    sendRequest,
-    setInstallType,
+    load,
+    onAlarm,
+    open,
+    refresh,
+    request,
+    requestPair,
+    setAutoSelectPort,
     setServerUrl,
     setToken,
-    onLocalStorageChanged,
+    toggleOpenWhenDone,
   };
 }

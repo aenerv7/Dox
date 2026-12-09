@@ -6,6 +6,13 @@ import {App} from "./popup/App";
 import {useThemePreference} from "./popup/useThemePreference";
 import "./index.css";
 
+// This build has no side panel, so the popup layout applies even when the panel is
+// shown through the Firefox popup-window fallback.
+document.documentElement.dataset.surface = "popup";
+
+document.documentElement.lang = chrome.i18n.getUILanguage();
+document.title = chrome.i18n.getMessage("extensionName");
+
 function PopupRoot() {
   const { theme, themePreference, setThemePreference } = useThemePreference();
 
@@ -18,9 +25,6 @@ function PopupRoot() {
     </FluentProvider>
   );
 }
-
-document.documentElement.lang = chrome.i18n.getUILanguage();
-document.title = chrome.i18n.getMessage("extensionName");
 
 createRoot(document.getElementById("app") as HTMLElement).render(
   <StrictMode>

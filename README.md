@@ -474,9 +474,9 @@ python .\Firefox\fix_duplicate.py fix
 
 ### Ghost Downloader 浏览器扩展（Dox 修改版）
 
-[此扩展](./Firefox/Add-Ons/Ghost%20Downloader)是 Dox 公开维护的独立分支，非 Ghost Downloader 官方发行版，适用于桌面版 Firefox 140 及以上版本，不包含下载器本体。
+[此扩展](./Firefox/Add-Ons/Ghost%20Downloader)是 Dox 公开维护的独立分支，非 Ghost Downloader 官方发行版，适用于桌面版 Firefox 140 及以上版本，不包含下载器本体。当前版本同步上游扩展 2.4.1。
 
-扩展不在隐私窗口中运行。在普通窗口中，它识别下载并把任务交给配对的桌面端；需要登录的资源可能连同 Cookie、Authorization 等请求头一起转交。预览和下载会访问资源网站。如果选择外部 FFmpeg 处理，扩展每次发送前都会单独请求确认；取消则不发送。数据和接收方详见[隐私声明](./Firefox/Add-Ons/Ghost%20Downloader/PRIVACY.md)。
+扩展与上游一致可在隐私窗口中运行。它识别下载并把任务交给配对的桌面端；需要登录的资源可能连同 Cookie、Authorization 等请求头一起转交。预览和下载会访问资源网站。页面内的媒体按钮可拖动，并按站点记住位置。如果选择外部 FFmpeg 处理，扩展每次发送前都会单独请求确认；取消则不发送。数据和接收方详见[隐私声明](./Firefox/Add-Ons/Ghost%20Downloader/PRIVACY.md)。
 
 1. 按[开发文档](./DEVELOPMENT.md#322-ghost-downloader)构建后，打开 `about:debugging#/runtime/this-firefox`，点击“临时载入附加组件”，选择模块内的 `dist/manifest.json`（不是 `public/manifest.json`）。临时扩展会在 Firefox 重启后卸载。
 2. 启动桌面端，打开扩展面板，按提示完成配对，确认面板显示“已连接”。

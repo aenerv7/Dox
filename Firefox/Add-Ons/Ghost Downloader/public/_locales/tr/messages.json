@@ -8,10 +8,10 @@
   "ffmpegConsentAllow": {
     "message": "Bir kez gönder"
   },
-  "extensionDescription": {
-    "message": "Dox tarafından geliştirilen bu resmî olmayan eklentiyle Ghost Downloader görevlerini yönetin ve tarayıcıdaki kaynakları masaüstü uygulamasına gönderin."
-  },
   "extensionName": {
     "message": "Ghost Downloader tarayıcı eklentisi (Dox sürümü)"
+  },
+  "extensionDescription": {
+    "message": "Dox tarafından geliştirilen bu resmî olmayan eklentiyle Ghost Downloader görevlerini yönetin ve tarayıcıdaki kaynakları masaüstü uygulamasına gönderin."
   }
 }

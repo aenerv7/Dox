@@ -8,12 +8,6 @@
   "ffmpegConsentAllow": {
     "message": "Kirim sekali"
   },
-  "extensionDescription": {
-    "message": "Ekstensi tidak resmi dari Dox untuk mengelola tugas Ghost Downloader dan mengirim sumber daya dari peramban ke aplikasi desktop."
-  },
-  "extensionName": {
-    "message": "Ekstensi peramban Ghost Downloader (edisi Dox)"
-  },
   "about": {
     "message": "Tentang"
   },
@@ -22,10 +16,6 @@
   },
   "advancedFeaturesHint": {
     "message": "Aktifkan sesuai kebutuhan; beberapa fitur memerlukan injeksi script ke halaman atau izin khusus"
-  },
-  "audio": {
-    "message": "Audio",
-    "description": "Badge label for audio resources"
   },
   "audioTrack": {
     "message": "Trek Audio"
@@ -181,5 +171,11 @@
   },
   "errorFeatureToggleFailed": {
     "message": "Toggle fitur gagal"
+  },
+  "extensionName": {
+    "message": "Ekstensi peramban Ghost Downloader (edisi Dox)"
+  },
+  "extensionDescription": {
+    "message": "Ekstensi tidak resmi dari Dox untuk mengelola tugas Ghost Downloader dan mengirim sumber daya dari peramban ke aplikasi desktop."
   }
 }

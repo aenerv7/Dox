@@ -6,7 +6,7 @@ $root = $PSScriptRoot
 $dist = Join-Path $root 'dist'
 $out = Join-Path $root 'web-ext-artifacts'
 $id = 'ghost-downloader@magi'
-$version = '1.0.1'
+$version = '1.1.0'
 $stem = "ghost-downloader-$version"
 $npm = if ($IsWindows) { 'npm.cmd' } else { 'npm' }
 

@@ -17,10 +17,6 @@
   "advancedFeaturesHint": {
     "message": "必要に応じて有効化。一部機能はページへの注入や特殊な権限が必要です"
   },
-  "audio": {
-    "message": "音声",
-    "description": "Badge label for audio resources"
-  },
   "audioTrack": {
     "message": "音声トラック"
   },
@@ -597,16 +593,6 @@
   "resolving": {
     "message": "解析中"
   },
-  "resource": {
-    "message": "リソース",
-    "description": "Fallback badge label when type is unknown"
-  },
-  "resourceBridgeUnavailableDescription": {
-    "message": "現在のタブはリソースリストを提供できません。"
-  },
-  "resourceBridgeUnavailableTitle": {
-    "message": "現在のタブはリソースブリッジをサポートしていません"
-  },
   "resourceProcessed": {
     "message": "リソースの処理に成功しました"
   },
@@ -633,12 +619,6 @@
   },
   "scanning": {
     "message": "スキャン中…"
-  },
-  "scopeCurrentPage": {
-    "message": "現在のページ"
-  },
-  "scopeOtherPages": {
-    "message": "その他のページ"
   },
   "screenCapture": {
     "message": "画面キャプチャ"
@@ -667,32 +647,14 @@
       }
     }
   },
-  "sendCount": {
-    "message": "送信 ($1)",
-    "placeholders": {
-      "1": {
-        "content": "$1",
-        "example": "3"
-      }
-    }
-  },
   "sendCurrentMediaToGhostDownloader": {
     "message": "現在のメディアを Ghost Downloader に送信"
-  },
-  "sendToDesktop": {
-    "message": "Ghost Downloader に送信"
   },
   "sending": {
     "message": "送信中"
   },
   "sent": {
     "message": "送信済み"
-  },
-  "sentToBrowserDownload": {
-    "message": "ブラウザのダウンロードに渡しました"
-  },
-  "sentToDesktop": {
-    "message": "Ghost Downloader に送信しました"
   },
   "serverUrlSaved": {
     "message": "アドレスが保存されました"
@@ -726,10 +688,6 @@
   },
   "unmute": {
     "message": "ミュート解除"
-  },
-  "video": {
-    "message": "動画",
-    "description": "Badge label for video resources"
   },
   "videoRecording": {
     "message": "動画録画"
@@ -804,9 +762,6 @@
   "filterOther": {
     "message": "その他"
   },
-  "moreKinds": {
-    "message": "その他の種類"
-  },
   "sortByTime": {
     "message": "時間"
   },
@@ -815,9 +770,6 @@
   },
   "sortByName": {
     "message": "名前"
-  },
-  "searchResourcesPlaceholder": {
-    "message": "名前またはリンクを検索"
   },
   "noMatchingResourcesTitle": {
     "message": "一致するリソースがありません"

@@ -1,4 +1,4 @@
-// First listed release only. No updates and no third-party endpoints.
+// First listed release, later listed updates. No third-party endpoints.
 import { createHmac, createHash, randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { parseEnv } from 'node:util';
@@ -11,7 +11,7 @@ const reader = 'dox-reader@magi';
 const upstream = 'ghostdownloader@github.com';
 const guid = 'ghost-downloader@magi';
 const slug = 'ghost-downloader-dox';
-const version = '1.0.1';
+const version = '1.1.0';
 const target = `addons/addon/${encodeURIComponent(guid)}/`;
 const artifacts = `web-ext-artifacts/ghost-downloader-${version}-`;
 const unsigned = `${artifacts}unsigned.zip`;
@@ -123,15 +123,54 @@ async function status(request, id) {
   requireThat(safeUuid(data.uuid) === id && data.channel === 'listed', 'Upload does not match listed channel or UUID.');
   return { uuid: id, processed: data.processed, valid: data.valid, submitted: data.submitted, version: data.version };
 }
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function waitForUpload(request, id) {
+  for (let attempt = 0; attempt < 60; attempt += 1) {
+    const state = await status(request, id);
+    if (state.processed) { return state; }
+    await delay(2000);
+  }
+  throw new ReleaseError('Upload was not processed in time.');
+}
+async function listedVersion(request) {
+  return request(`${target}versions/${encodeURIComponent(version)}/`, 'GET', undefined, missing);
+}
+async function publish(request, listing) {
+  requireThat(!await listedVersion(request), `Version ${version} already exists.`);
+  const data = await bytes(unsigned);
+  const m = zipManifest();
+  requireThat(m.version === version && m.browser_specific_settings.gecko.id === guid, 'Unexpected ID or version inside ZIP.');
+  const form = formFile('upload', unsigned, 'application/zip', data);
+  form.set('channel', 'listed');
+  const result = await request('addons/upload/', 'POST', form);
+  const id = safeUuid(result.uuid);
+  const hashes = { unsigned: digest(data), source: digest(await bytes(source)) };
+  await writeFile(receipt(id), JSON.stringify(hashes), { flag: 'wx', mode: 0o600 });
+  const upload = await waitForUpload(request, id);
+  requireThat(upload.valid && upload.version === version, 'Upload is invalid or reports another version.');
+  requireThat(!upload.submitted, 'Upload was already consumed by a version.');
+
+  // Source and upload in one call: the version cannot be edited into an upload afterwards.
+  const body = new FormData();
+  body.set('upload', id);
+  body.set('source', new Blob([await bytes(source)], { type: 'application/zip' }), `ghost-downloader-${version}-source.zip`);
+  const created = await request(`${target}versions/`, 'POST', body);
+  requireThat(created.version === version && created.channel === 'listed', 'Unexpected created version.');
+
+  await request(`${target}versions/${created.id}/`, 'PATCH', {
+    approval_notes: listing.version.approval_notes,
+    release_notes: listing.version.release_notes,
+  });
+  console.log(JSON.stringify({ version, fileStatus: created.file?.status, edit: created.edit_url }));
+}
 async function identity(request, owner) {
   const a = await request(target);
   requireThat(a.guid === guid && a.slug === slug && a.authors.some(x => x.id === owner), 'Refusing to edit an unrelated add-on.');
   const filter = 'filter=all_without_unlisted';
   const versions = await request(`${target}versions/?${filter}`);
-  requireThat(versions.count === 1 && versions.results[0]?.version === version, 'Expected only the first listed version.');
-  const versionId = versions.results[0].id;
-  requireThat(Number.isSafeInteger(versionId), 'Missing AMO version ID.');
-  const v = await request(`${target}versions/${versionId}/`);
+  const match = versions.results.find(entry => entry.version === version);
+  requireThat(match, `Version ${version} is not on AMO.`);
+  const v = await request(`${target}versions/${match.id}/`);
   requireThat(v.channel === 'listed' && v.version === version && 'source' in v, 'Expected own listed version.');
   return { a, v };
 }
@@ -156,7 +195,7 @@ async function verify(request, listing, owner) {
 }
 async function main() {
   const [command, arg, ...extra] = process.argv.slice(2);
-  requireThat(['check', 'upload', 'status', 'create', 'finalize', 'verify'].includes(command) && !extra.length, 'Use: check | upload listed | status UUID | create UUID | finalize | verify');
+  requireThat(['check', 'upload', 'status', 'create', 'finalize', 'verify', 'publish'].includes(command) && !extra.length, 'Use: check | upload listed | status UUID | create UUID | finalize | verify | publish');
   let id;
   if (['status', 'create'].includes(command)) { id = safeUuid(arg); }
   else if (command === 'upload') { requireThat(arg === 'listed', 'Use: upload listed'); }
@@ -165,10 +204,17 @@ async function main() {
   requireThat(listing.slug === slug && listing.privacy_policy?.['zh-CN'] && listing.privacy_policy?.['en-US'], 'Invalid listing or privacy policy.');
   const request = await connect();
   const owner = await identify(request);
-  if (['check', 'upload', 'create'].includes(command)) { await checkNew(request); }
-  if (command === 'check') { console.log(`Dox Reader author verified; ${guid} differs from ${upstream}; target GUID and slug not found.`); return; }
+  if (['upload', 'create'].includes(command)) { await checkNew(request); }
+  if (command === 'check') {
+    const addon = await request(target, 'GET', undefined, missing);
+    requireThat(addon === null || (addon.guid === guid && addon.slug === slug), 'Target GUID belongs to another listing.');
+    const versions = addon ? (await request(`${target}versions/?filter=all_without_unlisted`)).results.map(entry => entry.version) : [];
+    console.log(JSON.stringify({ guid, slug, listed: Boolean(addon), versions }));
+    return;
+  }
   if (command === 'upload') { return upload(request); }
   if (command === 'status') { console.log(JSON.stringify(await status(request, id))); return; }
+  if (command === 'publish') { return publish(request, listing); }
   if (command === 'create') {
     const hashes = JSON.parse(await readFile(receipt(id)));
     requireThat(hashes.unsigned === digest(await bytes(unsigned)) && hashes.source === digest(await bytes(source)), 'Upload receipt or local artifacts do not match.');

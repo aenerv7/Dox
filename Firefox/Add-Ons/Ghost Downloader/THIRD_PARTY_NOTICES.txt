@@ -6,9 +6,9 @@ endorsed by either project. The original copyright notices remain applicable.
 Fork source: https://github.com/aenerv7/Dox/tree/main/Firefox/Add-Ons/Ghost%20Downloader
 
 Ghost Downloader 3: https://github.com/XiaoYouChR/Ghost-Downloader-3
-Upstream revision: cc55b9a4cd96c29ca6393782107bb7f041a123b1 (extension 2.3.4).
+Upstream revision: 4b82b2350d8beec5190d171093b7456cdf21ec6d (extension 2.4.1).
 License of this fork: GPL-3.0-only. See LICENSE for the full text.
-Modified by aenerv7 on 2026-11-27. The extension is separately identified and
+Modified by aenerv7 on 2026-12-09. The extension is separately identified and
 built for Firefox. The Firefox fixes incorporated from aenerv7's source branch
 fix/firefox-popup-layout-and-downloads (c962609a8dced7e0e8ce09e9bb3b2bc096c68d76):
   1. Restore the popup theme before the first paint to prevent background flashes.

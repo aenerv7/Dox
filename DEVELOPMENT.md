@@ -1643,11 +1643,26 @@ Android 10+ 设备装 Shizuku 并授权后：逐项设置 → 回系统设置确
 
 [模块根目录](./Firefox/Add-Ons/Ghost%20Downloader)是独立 npm 项目，以该目录的 `package.json` 和锁文件为准；不要在 Dox 根目录运行 npm。用户安装和配对见[根 README](./README.md#ghost-downloader-浏览器扩展dox-修改版)，本节只记录来源、构建和发布维护。
 
-源码来自 [Ghost-Downloader-3 的浏览器扩展](https://github.com/XiaoYouChR/Ghost-Downloader-3/tree/cc55b9a4/browser_extension/app)，本仓库维护 Firefox 版本，不包含上游桌面端。[来源补丁](https://github.com/XiaoYouChR/Ghost-Downloader-3/pull/1235)未合并；同步上游时须保留并复测三项行为：
+源码来自 [Ghost-Downloader-3 的浏览器扩展](https://github.com/XiaoYouChR/Ghost-Downloader-3/tree/4b82b2350d8beec5190d171093b7456cdf21ec6d/browser_extension/app)，本仓库维护 Firefox 版本，不包含上游桌面端。当前基线是扩展 2.4.1，本分支版本 1.1.0；同步时用上游 `src/`、`tests/*.test.ts`、`public/_locales`、`public/manifest.json`、`popup.html`、`tsconfig.json` 覆盖，再按下文恢复本地改动。[来源补丁](https://github.com/XiaoYouChR/Ghost-Downloader-3/pull/1235)未合并；须保留并复测三项行为：
 
 - 面板首次绘制就使用已保存主题；用与系统相反的主题关闭、重开面板，不应闪回默认色。
 - “任务”“资源”“图片”共用的空状态随页面内容排列；切换空页签时，图标和文字不应上下跳动。
 - 在 Firefox 的原生保存对话框出现前识别附件下载，只在桌面端接受任务或离线入队成功后取消原请求；关闭接管时，原生下载仍可用。
+
+本地改动分布（同步后逐项恢复）：
+
+| 位置 | 改动 |
+|---|---|
+| `public/manifest.json` | Firefox 专用：去掉 `sidePanel`、`background.scripts`、gecko ID 与数据收集声明、`webRequestBlocking` |
+| `vite.config.ts`、`scripts/build.mjs` | 只构建 Firefox 140，输出 `dist/`，从 `vendor/cat-catch` 复制捕获脚本并附许可 |
+| `scripts/test.mjs` | 同时运行上游 `tests/*.test.ts` 与本地 `tests/**/*.test.mjs` |
+| `src/background/firefox-download.ts`、`src/background/resource-bridge.ts` 的 `sendDownload` | 响应阶段的下载接管，绕过 Firefox 缺失的 `downloads.onDeterminingFilename` |
+| `src/background/response-meta.ts` | 响应头解析（大小、附件、范围、文件名、Cookie），被捕获与接管共用 |
+| `src/background/ffmpeg-consent.ts`、`public/ffmpeg-consent.*` | 在线 FFmpeg 逐次确认；背景脚本拦截 `catCatchFFmpeg` 消息 |
+| `public/popup-theme.js`、`src/popup/useThemePreference.ts`、`popup.html`、`src/index.css` | 首帧主题恢复 |
+| `src/popup/components/EmptyState.tsx` | 去掉垂直居中与 `flex: 1` |
+| `src/background/chrome-helpers.ts` | Firefox 无手势时以弹出窗口代替 `action.openPopup` |
+| `public/_locales/*` | 恢复本分支名称与描述，并补上确认界面三条文案 |
 
 从仓库根目录执行：
 
@@ -1661,9 +1676,12 @@ npm run build
 
 `dist/` 是可临时载入的 Firefox 构建。在模块根运行 `pwsh -File ./release.ps1`，本地打包到 `web-ext-artifacts/`；脚本不提交至 AMO。密钥、本机环境文件及发布产物不得入库。打包成功不等于已签名或已上架。
 
-首次公开提交使用模块内的 `node scripts/amo.mjs`：先执行 `check` 核实账号和独立 ID，再执行 `upload listed`，用返回的 UUID 执行 `status UUID`。仅在校验完成且有效后执行 `create UUID`；它同时附上源码、图标和隐私政策。若条目已创建但附件未齐，用 `finalize` 续传，不要重新创建。`verify` 仅查询审核状态。此客户端仅用于本分支 1.0.0 首发，不会给上游扩展或 Dox Reader 升级。
+发布使用模块内的 `node scripts/amo.mjs`，凭据沿用 `Firefox/Add-Ons/Dox Reader/.env.release`：
 
-除三项修复和两项发布适配外，尽量保留上游行为。同步上游后，确认 manifest 仍禁止隐私窗口运行，且向外部 FFmpeg 每次发送前均须在扩展内确认；取消或关闭确认界面不得发送，上一次同意也不能代替下一次。桌面版最低 Firefox 140，以支持内置的数据收集声明。数据流向变更须同步核对 manifest 与[隐私声明](./Firefox/Add-Ons/Ghost%20Downloader/PRIVACY.md)。
+- 版本更新：先改 `public/manifest.json`、`package.json`、`package-lock.json`、`release.ps1` 与 `amo-listing.json` 的版本，再 `node scripts/amo.mjs publish`；它上传未签名 ZIP、附上源码包、创建 listed 版本并写入审核说明与更新说明，最后打印版本状态。若已存在同版本，先删除本地产物或改版本号，不要重复提交。
+- 首发流程保留：`check` 查看账号与已有版本，`upload listed` 上传，`status UUID` 校验，`create UUID` 注册条目并附源码、图标和隐私政策，`finalize` 续传，`verify` 查询审核状态。
+
+除三项修复和发布适配外，尽量保留上游行为。隐私窗口与上游一致：manifest 不声明 `incognito`，发布脚本会拒绝意外加入的限制；向外部 FFmpeg 每次发送前均须在扩展内确认，取消或关闭确认界面不得发送，上一次同意也不能代替下一次。桌面版最低 Firefox 140，以支持内置的数据收集声明。数据流向变更须同步核对 manifest 与[隐私声明](./Firefox/Add-Ons/Ghost%20Downloader/PRIVACY.md)。
 
 ---
 
@@ -1678,6 +1696,7 @@ npm run build
 | Dox Reader（Web 版） | Node.js 24+；Cloudflare 账号 | `cd "Dox Reader/Cloudflare Workers"; npm ci; npm run check`；部署须授权 |
 | Firefox/Add-Ons/Dox Reader（Dox Reader 扩展） | Node.js 24+；发布另需 AMO API 凭据 | `cd "Firefox/Add-Ons/Dox Reader"; npm ci; npm run check`；`pwsh -File release.ps1 -SkipSign` |
 | Firefox/Add-Ons/AutoSortBookmarks | Firefox 142+；Node.js（测试） | `node --test Firefox/Add-Ons/AutoSortBookmarks/tests/sorter.test.js` |
+| Firefox/Add-Ons/Ghost Downloader | Node.js 22+；Firefox 140+（临时载入测试）；发布另需 AMO 凭据 | `cd "Firefox/Add-Ons/Ghost Downloader"; npm ci; npm test; npm run typecheck; npm run build`；`pwsh -File ./release.ps1` |
 | Firefox（默认应用重复项清理） | Windows；Python 3.11+ | `python -B -m unittest discover -s Firefox -p test_duplicate.py -v`；`python -B Firefox/fix_duplicate.py detect` |
 | DeepSeek Harness Launcher | PowerShell 7，VS Build Tools | `DeepSeek Harness/Launcher/scripts/build.ps1` |
 | Sub-Store（Cloudflare Workers） | Node.js 24+；Cloudflare 账号与 API Token | `cd sub-store; npm ci; npm run check`；`cd sub-store-front-end; npm ci; npm run build` |
