@@ -1678,7 +1678,7 @@ npm run build
 
 发布使用模块内的 `node scripts/amo.mjs`，凭据沿用 `Firefox/Add-Ons/Dox Reader/.env.release`：
 
-- 版本更新：先改 `public/manifest.json`、`package.json`、`package-lock.json`、`release.ps1` 与 `amo-listing.json` 的版本，再 `node scripts/amo.mjs publish`；它上传未签名 ZIP、附上源码包、创建 listed 版本并写入审核说明与更新说明，最后打印版本状态。若已存在同版本，先删除本地产物或改版本号，不要重复提交。
+- 版本更新：先改 `public/manifest.json`、`package.json`、`package-lock.json`、`release.ps1` 与 `amo-listing.json` 的版本，再 `node scripts/amo.mjs publish`；它上传未签名 ZIP、附上源码包、创建 listed 版本并写入审核说明与更新说明，最后打印版本状态。若已存在同版本，先删除本地产物或改版本号，不要重复提交。`publish` 不改条目级的隐私政策；改了 `amo-listing.json` 的 `privacy_policy` 后执行 `finalize` 同步，并用 `verify` 确认 `privacy` 为 `true`。
 - 首发流程保留：`check` 查看账号与已有版本，`upload listed` 上传，`status UUID` 校验，`create UUID` 注册条目并附源码、图标和隐私政策，`finalize` 续传，`verify` 查询审核状态。
 
 除三项修复和发布适配外，尽量保留上游行为。隐私窗口与上游一致：manifest 不声明 `incognito`，发布脚本会拒绝意外加入的限制；向外部 FFmpeg 每次发送前均须在扩展内确认，取消或关闭确认界面不得发送，上一次同意也不能代替下一次。桌面版最低 Firefox 140，以支持内置的数据收集声明。数据流向变更须同步核对 manifest 与[隐私声明](./Firefox/Add-Ons/Ghost%20Downloader/PRIVACY.md)。
