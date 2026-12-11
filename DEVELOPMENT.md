@@ -33,6 +33,7 @@
    - 3.20 [Windhawk 模组](#320-windhawk-模组)
    - 3.21 [Windows（注册表脚本与快捷方式）](#321-windows注册表脚本与快捷方式)
    - 3.22 [Ghost Downloader](#322-ghost-downloader)
+   - 3.23 [Wi-Fi Share Keeper](#323-wi-fi-share-keeper)
 4. [开发环境与构建命令速查](#4-开发环境与构建命令速查)
 5. [提交前检查](#5-提交前检查)
 
@@ -52,7 +53,7 @@ Dox 是一个个人自用的 Windows/macOS 工具、浏览器扩展、用户脚�
 | C++20 / Win32 API | `DeepSeek Harness/Launcher/` | DeepSeek Harness 本地托盘监督器 |
 | C++17 / C++20 + foobar2000 SDK | `foo_vespertine_analyze/` | foobar2000 假 Hi-Res 检查组件（核心是纯 C++17，胶水层用 foobar2000 SDK + Win32 API） |
 | Python 3.11+ / 标准库 | `Firefox/` | Firefox / Zen 默认应用重复项清理 |
-| Swift 5.9 | `SizerSwift/**` | macOS 菜单栏窗口调整工具 |
+| Swift 5.9 | `SizerSwift/**`、`WiFiShareKeeper/**` | macOS 菜单栏工具 |
 | JavaScript / Cloudflare Workers | `sub-store/`、`sub-store-front-end/`、`bwh-traffic/` | Sub-Store 前后端在 Cloudflare Workers 上的部署适配（构建期拉取上游源码）、搬瓦工流量订阅头 Worker |
 | JavaScript | `Scripts/Userscripts/*.user.js`、`Firefox/Add-Ons/AutoSortBookmarks/`、`Firefox/Add-Ons/Dox Reader/` | 浏览器用户脚本、Manifest V3 扩展 |
 | CSS | `CSS/*.css` | 字体映射 |
@@ -67,6 +68,7 @@ Dox 是一个个人自用的 Windows/macOS 工具、浏览器扩展、用户脚�
 |---|---|---|
 | `SizerWin/` | 活跃 | 纯 C + Win32 API 版窗口调整工具 |
 | `SizerSwift/` | 活跃 | macOS 原生菜单栏窗口调整工具，Swift Package Manager 项目 |
+| `WiFiShareKeeper/` | 活跃 | 原生菜单栏 App + 随包启动的互联网共享保活服务 |
 | `CapsLockOSD/` | 活跃 | Windows 原生 Caps Lock 状态屏幕提示 |
 | `foo_vespertine_analyze/` | 活跃 | foobar2000 组件：频谱与位深取证，判假 Hi-Res（分析核心移植自 macOS 应用 Vespertine） |
 | `Dox Reader/Cloudflare Workers/` | 活跃 | 本地 IndexedDB + WebDAV 同步的 Web RSS 阅读器，无状态 Cloudflare Worker 代理 |
@@ -99,7 +101,7 @@ Dox 是一个个人自用的 Windows/macOS 工具、浏览器扩展、用户脚�
 
 - `.DS_Store`
 - `Firefox/**/web-ext-artifacts/`
-- `SizerSwift/.build/`、`SizerSwift/build/`
+- `SizerSwift/.build/`、`SizerSwift/build/`、`WiFiShareKeeper/.build/`、`WiFiShareKeeper/build/`
 - `SizerWin/SizerWin.exe`、`SizerWin/SizerWin_new.exe`、`SizerWin/*.obj`、`SizerWin/*.res`、`SizerWin/SizerWin.ini`
 - `DeepSeek Harness/Launcher/bin/`
 - `foo_vespertine_analyze/build/`、`foo_vespertine_analyze/.vs/`、`foo_vespertine_analyze/*.user`、`foo_vespertine_analyze/test/swift-parity/.build/`
@@ -1684,6 +1686,18 @@ npm run build
 除三项修复和发布适配外，尽量保留上游行为。隐私窗口与上游一致：manifest 不声明 `incognito`，发布脚本会拒绝意外加入的限制；向外部 FFmpeg 每次发送前均须在扩展内确认，取消或关闭确认界面不得发送，上一次同意也不能代替下一次。桌面版最低 Firefox 140，以支持内置的数据收集声明。数据流向变更须同步核对 manifest 与[隐私声明](./Firefox/Add-Ons/Ghost%20Downloader/PRIVACY.md)。
 
 ---
+
+### 3.23 Wi-Fi Share Keeper
+
+包名由 `CFBundleDisplayName` 决定，内部可执行文件、Bundle ID 和后台服务标签保持不变。菜单文案键在 `MenuText.swift`，对应 `Resources/*.lproj/Localizable.strings`；新增文案须同步六种语言，待批准标题保留 `%@` 占位符。
+
+图标源为 `WiFiShareKeeper/Tools/DrawIcons.swift`。在模块目录执行 `swift Tools/DrawIcons.swift build/art`，再用 `iconutil -c icns build/art/AppIcon.iconset -o Resources/AppIcon.icns` 和 `cp build/art/MenuTemplate*.png Resources/` 更新资源。发布版用 `./build.sh --identity MAGI-OpenSource`，复用已导入钥匙串的 SizerSwift 签名身份，不导出私钥。
+
+`WiFiShareKeeper` 是 AppKit 菜单栏进程；`SharingHelper` 是独立的 Swift 可执行文件。菜单以普通用户调用 `--status`，只读；通过 `SMAppService.daemon(plistName:)` 注册随包的 LaunchDaemon，与 `SMAppService.mainApp` 登录项独立。不要往 `/Library/Scripts` 或 `/Library/LaunchDaemons` 复制文件。
+
+保活以 `NAT.Enabled`、当前源服务、共享目标和系统识别的无线设备判定意图；不要从旧 `NAT.AirPort.Enabled` 或密码字段推断开关。运行状态要求对应上游的 `com.apple.NetworkSharing` 桥上存在活跃的 `apN` 成员。仅同一共享路径连续两次缺失且上游 IPv4、无线电就绪时，向动态存储发送 `Prefs:commit:` 通知。通知不是写入、更不是恢复成功；每次通知后等 20 秒读取实际状态。若原路径仍缺失，间隔 5 秒再确认才重试；两次都未恢复则记录错误并退出，交由下轮定时检查。此键和动态存储结构是 macOS 实现细节，升级系统后应在实机复核。
+
+验证：在 `WiFiShareKeeper/` 运行 `swift test && ./build.sh`，再运行 `"build/Wi-Fi Share Keeper.app/Contents/MacOS/SharingHelper" --status`。打包顺序为辅助程序签名 → App 签名 → 整包校验；`--identity` 或 `CODESIGN_IDENTITY` 可指定稳定签名。实机验收须分别确认后台批准、手动关闭共享不触发恢复、正常热点不被重启、已开启但缺失时恢复，以及开机后仍生效；不要为自动测试切换宿主机网络。
 
 ## 4. 开发环境与构建命令速查
 

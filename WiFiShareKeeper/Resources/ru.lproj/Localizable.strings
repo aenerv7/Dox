@@ -1,0 +1,14 @@
+"Checking hotspot…" = "Проверка точки доступа…";
+"Keep Wi-Fi sharing running at startup" = "Поддерживать общий доступ к интернету по Wi-Fi с момента запуска системы";
+"Show menu bar icon at login" = "Показывать значок в строке меню при входе в систему";
+"%@ (awaiting approval)" = "%@ (ожидает одобрения)";
+"Open Login Items & Background Permissions…" = "Открыть настройки объектов входа и разрешений на работу в фоновом режиме…";
+"Quit Menu Bar App" = "Завершить работу приложения строки меню";
+"Move the app to /Applications and check its background permission in Login Items." = "Переместите приложение в /Applications и проверьте в настройках объектов входа, разрешена ли ему работа в фоновом режиме.";
+"Could not start the status check" = "Не удалось запустить проверку состояния";
+"Status check failed" = "Не удалось проверить состояние";
+"Wi-Fi sharing is off" = "Общий доступ к интернету по Wi-Fi выключен";
+"Hotspot is running" = "Точка доступа работает";
+"Sharing is on, but the hotspot is not running" = "Общий доступ включён, но точка доступа не работает";
+"Waiting for the network or a known hotspot state" = "Ожидание подключения к сети или определения состояния точки доступа";
+"Unknown hotspot status" = "Состояние точки доступа неизвестно";

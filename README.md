@@ -29,6 +29,7 @@
 | [`Scripts/Userscripts`](./Scripts/Userscripts) | Tampermonkey/Greasemonkey 用户脚本 |
 | [`Scripts/PowerShell/rename-apk.ps1`](./Scripts/PowerShell/rename-apk.ps1) | 只修改 APK 应用名称、保持包名与签名身份不变的脚本 |
 | [`SizerSwift`](./SizerSwift) | macOS 菜单栏窗口调整工具 |
+| [Wi-Fi Share Keeper](#wi-fi-share-keeper) | macOS 有线网络共享到 Wi-Fi 的热点保活工具 |
 | [`SizerWin`](./SizerWin) | 不依赖 AutoHotkey 运行时的原生 Windows 窗口调整工具 |
 | [`Thunderbird`](./Thunderbird) | 从 Firefox 配置筛选并适配的 Thunderbird 用户层 user.js（字体、语言、滚动和拼写检查） |
 | [`Windhawk/CJKSpacer`](./Windhawk/CJKSpacer) | 为 Explorer 菜单和 Tooltip 的中日韩字符边界补空格的 Windhawk 模组 |
@@ -358,6 +359,18 @@ cd SizerSwift
 自签名包过不了 Gatekeeper。把 `SizerSwift.app` 拷给别人时对方首次打开会被拦下（或者在带隔离属性时报「已损坏」），需要在「系统设置 → 隐私与安全性」里手动放行、并自行授权辅助功能；完整步骤见 [`SizerSwift/INSTALL.md`](./SizerSwift/INSTALL.md)。
 
 完整实现架构、配置格式和维护说明见仓库根 [`DEVELOPMENT.md`](./DEVELOPMENT.md)。
+
+## Wi-Fi Share Keeper
+
+当「系统设置 → 通用 → 共享 → 互联网共享」已经开启，但 Wi-Fi 热点没有运行时，请求 macOS 用现有配置恢复。共享来源、目标、热点名称和密码全在系统设置里填写；App 不修改它们。手动关闭共享后，App 不会替你打开。
+
+菜单和状态提示跟随 macOS 的 App 语言，支持中文、英文、法文、西班牙文、俄文和阿拉伯文。
+
+1. 把 `Wi-Fi Share Keeper.app` 拖进 `/Applications` 并双击。从 1.0.0 升级时，先取消旧版保活和登录项、退出并移走 `WiFiShareKeeper.app`，以免两个同标识 App 共存。也可从源码执行 `cd WiFiShareKeeper && ./build.sh --install`（macOS 13+）。
+2. 点菜单栏 Wi-Fi 图标，勾选 **开机保活 Wi-Fi 共享**。按系统提示在「登录项与扩展」允许后台运行，可能需要管理员批准。未授权时只能查看状态。
+3. 如需登录后看到图标，再勾选 **登录时显示菜单栏图标**。保活服务不依赖菜单栏，退出菜单栏不会关闭热点或停止已授权的服务。
+
+保活每两分钟检查一次；发出恢复请求后等 20 秒复查，若同一路径仍缺失，再确认一次并重试，单轮最多两次请求。若一直显示「已开启共享，但热点未运行」，可在系统设置中手动关闭再打开互联网共享；App 不会自行切换开关。卸载前在菜单中取消两项勾选，再退出并删除 App。
 
 ## Firefox 用户层配置
 

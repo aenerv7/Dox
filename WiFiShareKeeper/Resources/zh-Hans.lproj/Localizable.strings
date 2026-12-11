@@ -1,0 +1,14 @@
+"Checking hotspot…" = "正在检测热点…";
+"Keep Wi-Fi sharing running at startup" = "开机保活 Wi-Fi 共享";
+"Show menu bar icon at login" = "登录时显示菜单栏图标";
+"%@ (awaiting approval)" = "%@（待系统批准）";
+"Open Login Items & Background Permissions…" = "打开登录项与后台权限…";
+"Quit Menu Bar App" = "退出菜单栏应用";
+"Move the app to /Applications and check its background permission in Login Items." = "请将 App 放在 /Applications 后再试，并检查「登录项与扩展」中的后台权限。";
+"Could not start the status check" = "无法启动状态检测";
+"Status check failed" = "状态检测失败";
+"Wi-Fi sharing is off" = "未开启 Wi-Fi 共享";
+"Hotspot is running" = "热点正在运行";
+"Sharing is on, but the hotspot is not running" = "已开启共享，但热点未运行";
+"Waiting for the network or a known hotspot state" = "等待网络就绪或确认热点状态";
+"Unknown hotspot status" = "无法识别热点状态";

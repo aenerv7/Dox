@@ -1,0 +1,14 @@
+"Checking hotspot…" = "Checking hotspot…";
+"Keep Wi-Fi sharing running at startup" = "Keep Wi-Fi sharing running at startup";
+"Show menu bar icon at login" = "Show menu bar icon at login";
+"%@ (awaiting approval)" = "%@ (awaiting approval)";
+"Open Login Items & Background Permissions…" = "Open Login Items & Background Permissions…";
+"Quit Menu Bar App" = "Quit Menu Bar App";
+"Move the app to /Applications and check its background permission in Login Items." = "Move the app to /Applications and check its background permission in Login Items.";
+"Could not start the status check" = "Could not start the status check";
+"Status check failed" = "Status check failed";
+"Wi-Fi sharing is off" = "Wi-Fi sharing is off";
+"Hotspot is running" = "Hotspot is running";
+"Sharing is on, but the hotspot is not running" = "Sharing is on, but the hotspot is not running";
+"Waiting for the network or a known hotspot state" = "Waiting for the network or a known hotspot state";
+"Unknown hotspot status" = "Unknown hotspot status";

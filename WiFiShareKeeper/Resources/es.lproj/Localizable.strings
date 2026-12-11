@@ -1,0 +1,14 @@
+"Checking hotspot…" = "Comprobando el punto de acceso…";
+"Keep Wi-Fi sharing running at startup" = "Mantener activa la conexión compartida por Wi-Fi desde el arranque";
+"Show menu bar icon at login" = "Mostrar el icono en la barra de menús al iniciar sesión";
+"%@ (awaiting approval)" = "%@ (pendiente de aprobación)";
+"Open Login Items & Background Permissions…" = "Abrir los ajustes de ítems de inicio y permisos en segundo plano…";
+"Quit Menu Bar App" = "Salir de la app de la barra de menús";
+"Move the app to /Applications and check its background permission in Login Items." = "Mueve la app a /Applications y comprueba en los ajustes de ítems de inicio si tiene permiso para ejecutarse en segundo plano.";
+"Could not start the status check" = "No se ha podido iniciar la comprobación del estado";
+"Status check failed" = "No se ha podido comprobar el estado";
+"Wi-Fi sharing is off" = "La conexión compartida por Wi-Fi está desactivada";
+"Hotspot is running" = "El punto de acceso está activo";
+"Sharing is on, but the hotspot is not running" = "La conexión compartida está activada, pero el punto de acceso no está activo";
+"Waiting for the network or a known hotspot state" = "A la espera de que haya red o se pueda determinar el estado del punto de acceso";
+"Unknown hotspot status" = "Se desconoce el estado del punto de acceso";

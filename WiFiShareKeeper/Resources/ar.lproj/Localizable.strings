@@ -1,0 +1,14 @@
+"Checking hotspot…" = "جارٍ التحقق من نقطة الاتصال…";
+"Keep Wi-Fi sharing running at startup" = "إبقاء مشاركة Wi‑Fi قيد التشغيل عند بدء التشغيل";
+"Show menu bar icon at login" = "إظهار أيقونة شريط القوائم عند تسجيل الدخول";
+"%@ (awaiting approval)" = "%@ (بانتظار الموافقة)";
+"Open Login Items & Background Permissions…" = "فتح عناصر تسجيل الدخول وأذونات العمل في الخلفية…";
+"Quit Menu Bar App" = "إنهاء تطبيق شريط القوائم";
+"Move the app to /Applications and check its background permission in Login Items." = "انقل التطبيق إلى /Applications وتحقّق من إذن عمله في الخلفية ضمن عناصر تسجيل الدخول.";
+"Could not start the status check" = "تعذّر بدء التحقق من الحالة";
+"Status check failed" = "فشل التحقق من الحالة";
+"Wi-Fi sharing is off" = "مشاركة Wi‑Fi متوقفة";
+"Hotspot is running" = "نقطة الاتصال تعمل";
+"Sharing is on, but the hotspot is not running" = "المشاركة مفعّلة، لكن نقطة الاتصال لا تعمل";
+"Waiting for the network or a known hotspot state" = "بانتظار الشبكة أو التعرّف على حالة نقطة الاتصال";
+"Unknown hotspot status" = "حالة نقطة الاتصال غير معروفة";
