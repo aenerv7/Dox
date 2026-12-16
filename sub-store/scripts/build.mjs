@@ -122,21 +122,47 @@ function installBackendDeps() {
         return;
     }
 
+    // npm 即使带 --omit=dev 仍会在 Arborist 阶段解析全部 devDependencies（如 @babel/*），
+    // 既拖慢构建，也会在上游 monorepo 分批发布窗口触发 ETARGET；构建期目录不入库，直接移除即可。
+    const pkgPath = path.join(backend, 'package.json');
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+
+    if (pkg.devDependencies) {
+        delete pkg.devDependencies;
+        fs.writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`);
+    }
+
+    const args = [
+        'install',
+        '--omit=dev',
+        '--no-package-lock',
+        '--ignore-scripts',
+        '--no-audit',
+        '--no-fund',
+        // 2.42.2 起上游依赖里有 GitHub release 直链包（shoutrrr-ts），
+        // npm 12 默认拒绝这类包；该包只出现在死分支的 eval 里，不会被 esbuild 解析。
+        '--allow-remote=all',
+    ];
+
     console.log('安装上游后端依赖');
-    run(
-        'npm',
-        [
-            'install',
-            '--omit=dev',
-            '--ignore-scripts',
-            '--no-audit',
-            '--no-fund',
-            // 2.42.2 起上游依赖里有 GitHub release 直链包（shoutrrr-ts），
-            // npm 12 默认拒绝这类包；该包只出现在死分支的 eval 里，不会被 esbuild 解析。
-            '--allow-remote=all',
-        ],
-        { cwd: backend },
-    );
+
+    try {
+        run('npm', args, { cwd: backend });
+    } catch (error) {
+        // 运行时依赖若撞上 npm 注册表分批发布窗口，回退到上游 release 提交时刻再解析一次。
+        const commitDate = run('git', ['show', '-s', '--format=%cI', 'HEAD'], {
+            cwd: UPSTREAM_ROOT,
+            capture: true,
+        }).trim();
+
+        if (!commitDate) {
+            throw error;
+        }
+
+        console.warn(`依赖安装失败，回退至上游发布时间（${commitDate}）重试...`);
+        fs.rmSync(path.join(backend, 'node_modules'), { recursive: true, force: true });
+        run('npm', [...args, `--before=${commitDate}`], { cwd: backend });
+    }
 }
 
 function run(command, args, { cwd = MODULE_ROOT, capture = false } = {}) {
